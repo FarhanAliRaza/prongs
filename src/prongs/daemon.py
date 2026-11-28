@@ -120,6 +120,9 @@ class ResultCollector:
             crash = crash_line(report.longrepr)
             if crash:
                 entry["crash"] = crash[:500]
+            where = getattr(report.longrepr, "reprcrash", None)
+            if where is not None:
+                entry["crash_at"] = f"{where.path}:{where.lineno}"  # the line that raised
 
     def pytest_collectreport(self, report):
         if report.failed:

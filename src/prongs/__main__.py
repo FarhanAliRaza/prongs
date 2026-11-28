@@ -629,57 +629,60 @@ def rerun_failures(repo: Path, failures: list[dict], record: bool) -> list[dict]
     ]
 
 
-def find_polluters(repo: Path, order_dependent: list[dict], results: list[dict]) -> None:
-    """For each order-dependent test, the one test it fails after: its
-    entry's `fails_after` (None when no single test does it). The tests that
-    ran before it in the selected run are halved, and the test run after
-    each half in a fresh process, until one is left: about log2 of them
-    short runs. A test already found to trip up another is tried first."""
-    from prongs.audit import observe
+def find_polluters(repo: Path, order_dependent: list[dict], results: list[dict],
+                   deselect: list[str]) -> None:
+    """For each order-dependent test, what it fails after: its entry's
+    `fails_after`, a test id or the path of a test module whose collection
+    is enough (None when the search has no answer). One more pytest run:
+    the tests that ran before it, in the order they ran, with a forked copy
+    of the process trying the order-dependent tests after each module is
+    collected and after each test (probe.py). Nothing where a process
+    cannot be forked."""
+    import shutil
+    import tempfile
 
+    from prongs import probe
+    from prongs.audit import pytest_cmd
+
+    if not probe.available():
+        return
+    ran = [r["id"] for r in results]
+    raised = {r["id"]: r.get("crash_at") for r in results}
+    victims = {entry["test"]: raised[entry["test"]] for entry in order_dependent}
+    upto = max(ran.index(v) for v in victims) + 1
+    # a parametrized id can differ from run to run: pytest is handed the function
+    targets = list(dict.fromkeys(t.split("[", 1)[0] for t in ran[:upto]))
+    out = tempfile.mkdtemp(prefix="prongs-probe-")
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("PRONGS_COV", "PRONGS_JOURNAL", "PRONGS_JOURNAL_KEY")}  # not a recorded run
     args = shlex.split(os.environ.get("PRONGS_RUN_ARGS", ""))
-    ran = [r["id"] for r in results if r["status"] != "skipped"]
-
-    def function(test: str) -> str:
-        # a parametrized id can differ from run to run: pytest is handed the function
-        return test.split("[", 1)[0]
-
-    def fails(before: list[str], victim: str) -> bool:
-        obs = observe(repo, sys.executable, args, targets=[*before, function(victim)],
-                      env={"PRONGS_IMPORT_STATE": "0"})
-        return obs["statuses"].get(victim) == "failed"
-
-    found: list[str] = []
+    env[probe.ENV] = json.dumps({"victims": victims, "args": args, "out": out})
+    try:
+        subprocess.run(
+            pytest_cmd(sys.executable, args + [f"--deselect={t}" for t in deselect], targets),
+            cwd=repo, env=env, capture_output=True, text=True)
+        found = probe.fails_after(Path(out), list(victims))
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
     for entry in order_dependent:
-        victim = entry["test"]
-        before = list(dict.fromkeys(function(t) for t in ran[:ran.index(victim)]))
-        before = [t for t in before if t != function(victim)]
-        entry["fails_after"] = next((t for t in found if t in before and fails([t], victim)), None)
-        if entry["fails_after"]:
-            continue
-        shown = False  # the tests left were run before the victim, and it failed
-        while len(before) > 1:
-            half = len(before) // 2
-            before = next((part for part in (before[:half], before[half:])
-                           if fails(part, victim)), [])
-            shown = True
-        if before and (shown or fails(before, victim)):
-            entry["fails_after"] = before[0]
-            found.append(before[0])
+        entry["fails_after"] = found[entry["test"]]
 
 
 def order_line(entry: dict) -> str:
     """An order-dependent test in one line: what it fails after, where it
     passes, and how it fails."""
-    if entry.get("fails_after"):
-        after, without = entry["fails_after"], "passes without it"
+    after = entry.get("fails_after")
+    if after and "::" not in after:
+        what, without = f"fails once {after} is collected, before any test runs", "passes without it"
+    elif after:
+        what, without = f"fails after {after}", "passes without it"
     else:
-        after = "other selected tests" + (
-            " (no single one of them)" if "fails_after" in entry else "")
+        what = "fails after other selected tests" + (
+            " (which one was not found)" if "fails_after" in entry else "")
         without = "passes without them"
     suite = {"passed": " and in the whole suite",
              "failed": ", fails in the whole suite"}.get(entry.get("suite"), "")
-    return f"{entry['test']} fails after {after}, {without}{suite}: {entry['error']}"
+    return f"{entry['test']} {what}, {without}{suite}: {entry['error']}"
 
 
 def notices(out: dict) -> list[str]:
@@ -793,7 +796,7 @@ def cmd_run(args) -> dict:
         excused = {e["test"] for e in order_dependent}
         failures = [r for r in failures if r["id"] not in excused]
         if order_dependent and cfg["find_polluters"]:
-            find_polluters(repo, order_dependent, results)
+            find_polluters(repo, order_dependent, results, aff.get("deselect", []))
     retry_s = time.monotonic() - t_retry
     out["failures"] = group_failures(failures)  # passes are summarized, not listed
     if flaky:
@@ -1008,9 +1011,9 @@ def main():
                                 "isolate_failures, else 2: the whole suite then settles "
                                 "it; 1: it is reported and not a failure; 0: it is a failure)")
             p.add_argument("--find-polluters", type=int, default=None, metavar="0|1",
-                           help="find the one test an order-dependent test fails after, by "
-                                "running it after halves of the tests that ran before it "
-                                "(default: [tool.prongs] find_polluters, else 1)")
+                           help="find the test an order-dependent test fails after: one "
+                                "more run of the tests before it, trying it in a forked copy "
+                                "after each (default: [tool.prongs] find_polluters, else 1)")
         if name == "audit":
             p.add_argument("--pytest-args", default=None,
                            help="extra pytest arguments for the full run "

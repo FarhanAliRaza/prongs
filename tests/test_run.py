@@ -293,10 +293,9 @@ def test_on_github_actions_a_test_at_fault_is_a_warning_on_its_file(polluted):
         "prongs: passed: ran 4 of 6 tests (2 not affected by the change) in Ns\n")
 
 
-def test_a_test_that_fails_after_no_single_test_says_so(repo):
-    # it takes two tests to trip this one up: halving the tests before it
-    # ends with nothing, and the run does not guess. A second victim of a
-    # test already found is matched to it first
+def test_each_order_dependent_test_gets_the_test_it_starts_failing_after(repo):
+    # one run finds them all: where it takes two tests to trip one up, it
+    # is the second of them the test starts failing after
     repo.write("pkg/shared.py", SHARED)
     repo.write("tests/test_p.py", "from pkg import shared\nfrom pkg.mod import a\n\n\n"
                "def test_one():\n    shared.SEEN.append(a())\n\n\n"
@@ -310,12 +309,32 @@ def test_a_test_that_fails_after_no_single_test_says_so(repo):
     repo.edit("pkg/mod.py", "return 1", "return 0 + 1")
     p = repo._run("prongs", "run", "--isolate-failures", "1", "--no-record")
     assert p.returncode == 0, p.stdout + p.stderr
-    one = "tests/test_p.py::test_one"
+    one, two = "tests/test_p.py::test_one", "tests/test_p.py::test_two"
     assert [(e["test"].split("::")[1], e["fails_after"]) for e in json.loads(p.stdout)["order_dependent"]] == [
-        ("test_victim", None), ("test_victim_of_one", one), ("test_victim_of_one_too", one)]
+        ("test_victim", two), ("test_victim_of_one", one), ("test_victim_of_one_too", one)]
     assert p.stderr.splitlines()[0] == (
-        f"prongs: order-dependent: {VICTIM} fails after other selected tests (no single one of "
-        "them), passes without them: assert 2 < 2")
+        f"prongs: order-dependent: {VICTIM} fails after {two}, passes without it: assert 2 < 2")
+
+
+def test_a_test_module_whose_import_is_what_trips_a_test_up_is_named(repo):
+    # no test has to run: collecting tests/test_i.py runs its module-level
+    # code, and that is what test_victim meets when test_cleanup is left out
+    repo.write("pkg/shared.py", SHARED)
+    repo.write("tests/test_i.py", "from pkg import shared\nfrom pkg.mod import a\n\n"
+               "shared.SEEN.append(0)\n\n\ndef test_i():\n    assert a() == 1\n")
+    repo.write("tests/test_p.py", "from pkg import shared\nfrom pkg.mod import a\n\n\n"
+               "def test_cleanup():\n    shared.reset()\n\n\n"
+               "def test_victim():\n    assert a() == 1\n    assert shared.SEEN == []\n")
+    repo.commit("a test module that leaves something behind when imported")
+    assert repo.record().returncode == 0
+    repo.edit("pkg/mod.py", "return 1", "return 0 + 1")
+    p = repo._run("prongs", "run", "--isolate-failures", "1", "--no-record")
+    assert p.returncode == 0, p.stdout + p.stderr
+    (entry,) = json.loads(p.stdout)["order_dependent"]
+    assert (entry["test"], entry["fails_after"]) == (VICTIM, "tests/test_i.py")
+    assert p.stderr.splitlines()[0] == (
+        f"prongs: order-dependent: {VICTIM} fails once tests/test_i.py is collected, before "
+        "any test runs, passes without it: assert [0] == []")
 
 
 def test_no_search_for_what_a_test_fails_after_when_asked_not_to(polluted):

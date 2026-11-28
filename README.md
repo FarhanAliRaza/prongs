@@ -227,11 +227,12 @@ A test that failed after the selected tests and passed in the suite has both out
 Set `isolate_failures = 1` to take an isolated pass at its word (reported, not a failure, no suite run), or `0` to count every failure as one.
 
 Either way such a test is a mistake in the tests, and the run shows it where a person looks.
-It is run again after halves of the tests that ran before it, until the one test it fails after is known (`fails_after` in its entry; about a dozen short runs at most, `find_polluters = 0` skips them).
+What it fails after is found in one more run, not by trying subsets: the tests that ran before it are collected and run again in one process, and after each module is imported and after each test a forked copy of that process tries the order-dependent test. The first copy in which it fails where it failed before names the culprit: a test, or a test module whose import is enough (`fails_after` in its entry; not on Windows, and `find_polluters = 0` skips it).
 One line on stderr names both, and on GitHub Actions that line is a warning on the test's file:
 
 ```
 prongs: order-dependent: tests/test_p.py::test_victim fails after tests/test_p.py::test_polluter, passes without it and in the whole suite: assert [1] == []
+prongs: order-dependent: tests/test_p.py::test_victim fails once tests/test_i.py is collected, before any test runs, passes without it: assert [0] == []
 ```
 
 A flaky test that failed and then passed when run again gets a line of its own (`prongs: flaky: ...`).

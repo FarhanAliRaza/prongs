@@ -37,7 +37,7 @@ from pathlib import Path
 import pytest
 
 from prongs import config as settings
-from prongs import evidence, journal, provenance, state
+from prongs import evidence, journal, probe, provenance, state
 
 # sys.monitoring (3.12+) costs nothing for code it has disabled; before it,
 # a profile function sees every call, which is slower but records the same
@@ -82,6 +82,7 @@ def pytest_load_initial_conftests(early_config, parser, args):
 
 def pytest_configure(config):
     _start(config)  # plugins loaded too late for the early hook (-p, in-process)
+    probe.register(config)  # a run that looks for what a test fails after
 
 
 def pytest_collection_finish(session):
