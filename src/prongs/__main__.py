@@ -629,6 +629,81 @@ def rerun_failures(repo: Path, failures: list[dict], record: bool) -> list[dict]
     ]
 
 
+def find_polluters(repo: Path, order_dependent: list[dict], results: list[dict]) -> None:
+    """For each order-dependent test, the one test it fails after: its
+    entry's `fails_after` (None when no single test does it). The tests that
+    ran before it in the selected run are halved, and the test run after
+    each half in a fresh process, until one is left: about log2 of them
+    short runs. A test already found to trip up another is tried first."""
+    from prongs.audit import observe
+
+    args = shlex.split(os.environ.get("PRONGS_RUN_ARGS", ""))
+    ran = [r["id"] for r in results if r["status"] != "skipped"]
+
+    def function(test: str) -> str:
+        # a parametrized id can differ from run to run: pytest is handed the function
+        return test.split("[", 1)[0]
+
+    def fails(before: list[str], victim: str) -> bool:
+        obs = observe(repo, sys.executable, args, targets=[*before, function(victim)],
+                      env={"PRONGS_IMPORT_STATE": "0"})
+        return obs["statuses"].get(victim) == "failed"
+
+    found: list[str] = []
+    for entry in order_dependent:
+        victim = entry["test"]
+        before = list(dict.fromkeys(function(t) for t in ran[:ran.index(victim)]))
+        before = [t for t in before if t != function(victim)]
+        entry["fails_after"] = next((t for t in found if t in before and fails([t], victim)), None)
+        if entry["fails_after"]:
+            continue
+        shown = False  # the tests left were run before the victim, and it failed
+        while len(before) > 1:
+            half = len(before) // 2
+            before = next((part for part in (before[:half], before[half:])
+                           if fails(part, victim)), [])
+            shown = True
+        if before and (shown or fails(before, victim)):
+            entry["fails_after"] = before[0]
+            found.append(before[0])
+
+
+def order_line(entry: dict) -> str:
+    """An order-dependent test in one line: what it fails after, where it
+    passes, and how it fails."""
+    if entry.get("fails_after"):
+        after, without = entry["fails_after"], "passes without it"
+    else:
+        after = "other selected tests" + (
+            " (no single one of them)" if "fails_after" in entry else "")
+        without = "passes without them"
+    suite = {"passed": " and in the whole suite",
+             "failed": ", fails in the whole suite"}.get(entry.get("suite"), "")
+    return f"{entry['test']} fails after {after}, {without}{suite}: {entry['error']}"
+
+
+def notices(out: dict) -> list[str]:
+    """The tests of this run that are themselves at fault, one line each for
+    whoever reads the log: order-dependent ones, and flaky ones that failed
+    and then passed. On GitHub Actions each is a warning on the test's file."""
+    found = [("Order-dependent test", "order-dependent", e["test"], order_line(e))
+             for e in out.get("order_dependent", [])]
+    found += [("Flaky test", "flaky", f["test"],
+               f"{f['test']} failed, then passed when run again: {f['why']}")
+              for f in out.get("flaky", []) if f.get("counted_as") == "flaky"]
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return [f"prongs: {kind}: {text}" for _, kind, _, text in found]
+
+    def data(text: str) -> str:
+        return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+    return [
+        "::warning file={},title={}::{}".format(
+            data(test.split("::", 1)[0]).replace(":", "%3A").replace(",", "%2C"), title, data(text))
+        for title, _, test, text in found
+    ]
+
+
 def cmd_run(args) -> dict:
     t0 = time.monotonic()
     repo = Path.cwd()
@@ -717,6 +792,8 @@ def cmd_run(args) -> dict:
             repo, suspects, record=mode == "coverage" and cfg["isolate_failures"] == 1)
         excused = {e["test"] for e in order_dependent}
         failures = [r for r in failures if r["id"] not in excused]
+        if order_dependent and cfg["find_polluters"]:
+            find_polluters(repo, order_dependent, results)
     retry_s = time.monotonic() - t_retry
     out["failures"] = group_failures(failures)  # passes are summarized, not listed
     if flaky:
@@ -930,6 +1007,10 @@ def main():
                                 "order-dependent, not a failure (default: [tool.prongs] "
                                 "isolate_failures, else 2: the whole suite then settles "
                                 "it; 1: it is reported and not a failure; 0: it is a failure)")
+            p.add_argument("--find-polluters", type=int, default=None, metavar="0|1",
+                           help="find the one test an order-dependent test fails after, by "
+                                "running it after halves of the tests that ran before it "
+                                "(default: [tool.prongs] find_polluters, else 1)")
         if name == "audit":
             p.add_argument("--pytest-args", default=None,
                            help="extra pytest arguments for the full run "
@@ -994,7 +1075,7 @@ def main():
         print(json.dumps(out, indent=2))
         code = exit_code(args.cmd, out)
         if args.cmd == "run":
-            print(headline(out), file=sys.stderr)
+            print(*notices(out), headline(out), sep="\n", file=sys.stderr)
             # the run's files are closed and its JSON is out; tearing down the
             # in-process pytest session's objects is all that is left, and on
             # DRF (1,626 tests) that took 0.5s of a 9s run

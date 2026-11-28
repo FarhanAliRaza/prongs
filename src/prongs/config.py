@@ -19,6 +19,11 @@ PRONGS_<NAME> environment variables, overridden by CLI flags.
                    change may be what makes one test break another. 1: it is
                    reported and does not fail the run. 0: no re-run, every
                    failure counts
+  find_polluters   1 (default): an order-dependent test is run again after
+                   halves of the tests that ran before it, until the one
+                   test it fails after is known, and the run names both. A
+                   dozen short pytest runs at most, the first time a test is
+                   found out. 0: only the test is named
 
 [tool.prongs] only:
 
@@ -59,6 +64,7 @@ DEFAULTS = {
     "flaky_window": 50,
     "flaky_retries": 2,
     "isolate_failures": 2,
+    "find_polluters": 1,
 }
 
 

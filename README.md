@@ -226,6 +226,16 @@ So the whole suite is then run, in a process of its own, and its verdict is the 
 A test that failed after the selected tests and passed in the suite has both outcomes on one tree: it is flaky from then on, and its retries settle it without the suite.
 Set `isolate_failures = 1` to take an isolated pass at its word (reported, not a failure, no suite run), or `0` to count every failure as one.
 
+Either way such a test is a mistake in the tests, and the run shows it where a person looks.
+It is run again after halves of the tests that ran before it, until the one test it fails after is known (`fails_after` in its entry; about a dozen short runs at most, `find_polluters = 0` skips them).
+One line on stderr names both, and on GitHub Actions that line is a warning on the test's file:
+
+```
+prongs: order-dependent: tests/test_p.py::test_victim fails after tests/test_p.py::test_polluter, passes without it and in the whole suite: assert [1] == []
+```
+
+A flaky test that failed and then passed when run again gets a line of its own (`prongs: flaky: ...`).
+
 Selected tests run in the order pytest is handed them: whole files first (those in a parent directory before those below it), then single tests.
 A parametrized test is handed over as its function, with the known parametrizations that are not selected deselected (`deselect` in the result), never as `name[id]`: an id built from a timestamp or a process id is different in the next run, and pytest refuses a whole run over one id it cannot find.
 The `conservation` block counts such an id as `renamed`.
@@ -312,6 +322,7 @@ max_map_age = 50     # a map more than N commits behind HEAD runs everything
 flaky_window = 50    # flaky evidence older than N rollups expires (0: nothing is flaky)
 flaky_retries = 2    # re-run failing flaky tests without the rest of the run up to N times
 isolate_failures = 2 # a failure that passes without the other selected tests is settled by the whole suite (1: excused; 0: a failure)
+find_polluters = 1   # name the test an order-dependent test fails after (0: only the test itself)
 ignore_docstrings = false  # true: a docstring edit is not a change
 native_commands = []       # programs that run no project Python: "git", "node"
 import_state = false       # true: select by what import produces; "shadow": only report
@@ -324,7 +335,7 @@ With a map, a changed test file or conftest outside them belongs to the other su
 
 | Variable | Meaning |
 |---|---|
-| `PRONGS_HISTORY_WINDOW`, `PRONGS_MAX_MAP_AGE`, `PRONGS_FLAKY_WINDOW`, `PRONGS_FLAKY_RETRIES`, `PRONGS_ISOLATE_FAILURES` | Override the settings above |
+| `PRONGS_HISTORY_WINDOW`, `PRONGS_MAX_MAP_AGE`, `PRONGS_FLAKY_WINDOW`, `PRONGS_FLAKY_RETRIES`, `PRONGS_ISOLATE_FAILURES`, `PRONGS_FIND_POLLUTERS` | Override the settings above |
 | `PRONGS_IGNORE_DOCSTRINGS=1` | Like `ignore_docstrings = true` |
 | `PRONGS_IMPORT_STATE=1` or `=shadow` | Like `import_state = true` or `"shadow"` |
 | `PRONGS_SUITE` | Like `suite`, as one string: `"tests/units tests/more"` |
