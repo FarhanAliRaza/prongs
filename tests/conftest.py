@@ -31,10 +31,13 @@ RECORDER_CHANNEL = {evidence.CHILD_DIR, evidence.CHILD_ROOT, evidence.CHILD_TEST
 
 def outer_setting(var: str) -> bool:
     """A variable that configures prongs or pytest for the session running
-    these tests (a CI job's PRONGS_IMPORT_STATE, say), not for the throwaway
-    projects they build. Not the recorder's own channel to the processes a
-    test starts: recording this suite follows prongs into those."""
-    return var == "PYTEST_ADDOPTS" or (var.startswith("PRONGS_") and var not in RECORDER_CHANNEL)
+    these tests (a CI job's PRONGS_IMPORT_STATE, say), or says where that
+    session runs (GITHUB_ACTIONS turns prongs's notices into annotations),
+    not for the throwaway projects they build. Not the recorder's own channel
+    to the processes a test starts: recording this suite follows prongs into
+    those."""
+    return var in ("PYTEST_ADDOPTS", "GITHUB_ACTIONS") or (
+        var.startswith("PRONGS_") and var not in RECORDER_CHANNEL)
 
 
 @pytest.fixture(autouse=True)
