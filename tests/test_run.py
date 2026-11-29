@@ -473,3 +473,16 @@ def test_a_run_says_in_one_line_what_it_did(repo):
     # a test the change adds is not in the map's count, and is in this one
     repo.write("tests/test_new.py", "def test_new():\n    assert True\n")
     assert line() == (0, "prongs: passed: ran 3 of 4 tests (1 not affected by the change) in Ns")
+
+
+def test_a_test_that_gained_parameters_ran_under_its_new_ids(recorded):
+    # the map knows test_a; the change parametrizes it, and it runs as
+    # test_a[1] and test_a[2]: the function ran, nothing planned was left out
+    recorded.edit(
+        "tests/test_m.py", "def test_a():\n    assert a() == 1\n",
+        "import pytest\n\n\n@pytest.mark.parametrize('n', [1, 2])\n"
+        "def test_a(n):\n    assert a() == 1\n")
+    out = recorded.cli("run")
+    c = out["conservation"]
+    assert (out["summary"]["status"], out["summary"]["ran"], out["summary"]["passed"]) == ("passed", 4, 4)
+    assert (c["conserved"], c.get("not_executed"), c["renamed"]) == (True, None, 1)

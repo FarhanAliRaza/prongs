@@ -97,7 +97,8 @@ def pytest_collection_finish(session):
 def classify_scope(config) -> str:
     """'collect' for --collect-only; 'partial' when the invocation restricts
     the item set (node ids, files, subdirectories, -k, -m, --deselect, --lf);
-    else 'full'. A session that ends with unobserved items is downgraded to
+    else 'full': the arguments cover the `suite` setting's paths, or with
+    none set, pytest's testpaths. A session that ends with unobserved items is downgraded to
     'partial' at finish (see ProngsCov.pytest_sessionfinish)."""
     if config.getoption("collectonly", default=False):
         return "collect"
@@ -115,7 +116,10 @@ def classify_scope(config) -> str:
     source = getattr(config, "args_source", None)
     if source is not None and source != config.ArgsSource.ARGS:
         return "full"  # no positional args: pytest chose testpaths / cwd
-    targets = [config.rootpath / p for p in (config.getini("testpaths") or ["."])]
+    # what a full run has to cover: the suite the map is of, when one is
+    # named (a repository of several suites and no testpaths), else pytest's own
+    suite = settings.suite(config.rootpath) or config.getini("testpaths") or ["."]
+    targets = [config.rootpath / p for p in suite]
     invocation_dir = Path(config.invocation_params.dir)
     covered = []
     for arg in config.args:

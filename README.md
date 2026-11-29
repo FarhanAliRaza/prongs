@@ -327,7 +327,7 @@ find_polluters = 1   # name the test an order-dependent test fails after (0: onl
 ignore_docstrings = false  # true: a docstring edit is not a change
 native_commands = []       # programs that run no project Python: "git", "node"
 import_state = false       # true: select by what import produces; "shadow": only report
-suite = []                 # the paths that are the suite, when pytest's configuration names none: ["tests/units"]
+suite = []                 # the paths that are the suite, when pytest's configuration names none: ["tests/units"]. A run that covers them is a full run
 ```
 
 Set `suite` when the repository holds more than one suite and pytest has no `testpaths` (unit tests in one job, integration tests in another).

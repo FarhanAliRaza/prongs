@@ -325,11 +325,12 @@ def _rollup_meta(con) -> dict:
     }
 
 
-def evidence_summary(con, repo: Path) -> tuple[dict, list[dict]]:
-    """(evidence block, contributing runs)."""
+def evidence_summary(con, repo: Path, holding: set[int] | None = None) -> tuple[dict, list[dict]]:
+    """(evidence block, contributing runs). `holding`: the runs the tests
+    that can still be run have their evidence from."""
     all_runs = mapdb.runs(con, lineage="own")
     full = mapdb.last_full_run(con)
-    contributing = mapdb.contributing_runs(con)
+    contributing = mapdb.contributing_runs(con, holding)
     commits = sorted({r["commit_sha"] for r in contributing if r["commit_sha"]})
     refreshed = None
     if full:
@@ -1130,7 +1131,6 @@ def select(db_path: Path, repo: Path, base: str | None = None, head: str | None 
         if rev is not None and provenance.rev_parse(repo, rev) is None:
             return {"error": f"unknown revision: {rev}", "mode": "error"}
     con = mapdb.connect(str(db_path))
-    ev, contributing = evidence_summary(con, repo)
     now = _Now(repo, head)
 
     # live tests whose module still exists (deleted modules cannot be run)
@@ -1161,6 +1161,7 @@ def select(db_path: Path, repo: Path, base: str | None = None, head: str | None 
             all_tests[test_id] = (mapped, deps_run)
         else:
             missing_modules.add(mod)
+    ev, contributing = evidence_summary(con, repo, {run for _, run in all_tests.values()})
     ev["missing_modules"] = sorted(missing_modules)
     coll_funcs, coll_files = collection_deps(con)
     recent = {

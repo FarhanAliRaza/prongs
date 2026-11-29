@@ -471,12 +471,11 @@ def conservation(aff: dict, results: list[dict]) -> dict:
     }
     ran = set(ids)
     vanished = set(aff.get("vanished", []))
-    # a parametrization the map knows and the function no longer has (an id
-    # built from a timestamp or a pid, a renamed parameter): the function
-    # ran, under the ids it has now
-    ran_functions = {i.split("[", 1)[0] for i in ran}
-    renamed = {t for t in planned - ran - vanished
-               if "[" in t and t.split("[", 1)[0] in ran_functions}
+    # an id the map knows and the function no longer has (built from a
+    # timestamp or a pid, a renamed parameter, a test that gained its first
+    # parameters): the function ran, under the ids it has now
+    ran_functions = {i.split("[", 1)[0] for i in ran if "[" in i}
+    renamed = {t for t in planned - ran - vanished if t.split("[", 1)[0] in ran_functions}
     not_executed = sorted(planned - ran - vanished - renamed)
     books = block["collected"] == block["selected"] + block["run_all"] + block["skipped"]
     block["conserved"] = books and not not_executed and len(ran) == len(ids)
