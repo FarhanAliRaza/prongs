@@ -33,9 +33,16 @@ code changed selects by this instead: the tests the other rules select, plus
 those that reach what import now produces differently. `"shadow"` keeps
 running everything and reports what selecting would have skipped.
 
+A Python file that is new is answered the same way (select.py asks, when
+selecting): what importing it built is under the globals of whoever imported
+it, and a function that loads it while a test runs names it. One the suite
+loads while it is collected with no import statement naming it was found by
+discovery: everything runs.
+
 Known limits: state no project global or class reaches (a registry inside a
 third-party library, the contents of an lru_cache), a name reached only by a
-computed string, and the parts of a value that differ on every import.
+computed string (a new module included: import_module(f"pkg.{name}") while a
+test runs), and the parts of a value that differ on every import.
 """
 
 from __future__ import annotations
@@ -66,6 +73,8 @@ VERSION = 3
 # the run-all reasons this rule answers: import-time code changed
 REASONS = ("module-level change in import-time file", "executed at import/collection time",
            "collection lists the names of")
+# one more, answered when selecting (see `reach`): a Python file that is new
+NEW_FILE = "changed file not in the map"
 ADDRESS = re.compile(r" at 0x[0-9a-fA-F]+|0x[0-9a-fA-F]{6,}")
 CLASS_NOISE = {"__dict__", "__weakref__", "__module__", "__qualname__", "__firstlineno__",
                "__static_attributes__", "__annotate_func__", "__annotations_cache__"}
@@ -544,31 +553,54 @@ def summary(change: dict) -> dict:
             "holders": change["holders"], "names": change["names"][:20]}
 
 
-def function_names(source: str) -> dict[str, tuple[set[str], set[str]]]:
-    """qualname -> (the names its body reads as they are, every identifier
-    it gets at some other way: attributes, strings that are identifiers
-    (getattr(x, "name")), and what it imports itself)."""
+def module_name(path: str) -> str:
+    """The last name a module file is imported by: a package's for its
+    __init__.py."""
+    p = PurePath(path)
+    return p.parent.name if p.name == "__init__.py" else p.stem
+
+
+class Mentions(typing.NamedTuple):
+    """What a function's body says of other code."""
+    bare: set[str]     # names read as they are
+    other: set[str]    # attributes, and strings that are identifiers or dotted ones
+    modules: set[str]  # the parts of the module names it imports
+    imports: set[tuple[tuple[str, ...], str]]  # (where `from m import` finds m, a name taken)
+
+
+def function_names(source: str, path: str = "") -> dict[str, Mentions]:
+    """qualname -> what its body mentions: names, attributes, strings that
+    are identifiers or dotted ones (getattr(x, "name"),
+    import_module("pkg.name")), and its own imports. `path`: the file, for
+    the relative ones."""
+    from prongs import units
+
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
         return {}
-    out: dict[str, tuple[set[str], set[str]]] = {}
+    out: dict[str, Mentions] = {}
 
     def walk(node, prefix: str) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 qual = prefix + child.name
-                bare, other = out.setdefault(qual, (set(), set()))
+                m = out.setdefault(qual, Mentions(set(), set(), set(), set()))
                 for n in ast.walk(child):
                     if isinstance(n, ast.Name):
-                        bare.add(n.id)
+                        m.bare.add(n.id)
                     elif isinstance(n, ast.Attribute):
-                        other.add(n.attr)
+                        m.other.add(n.attr)
                     elif isinstance(n, ast.ImportFrom):
-                        other.update(a.name for a in n.names)
-                    elif (isinstance(n, ast.Constant) and isinstance(n.value, str)
-                          and n.value.isidentifier()):
-                        other.add(n.value)
+                        m.modules.update((n.module or "").split("."))
+                        where = tuple(units.from_candidates(path, n))
+                        m.imports.update((where, a.name) for a in n.names)
+                    elif isinstance(n, ast.Import):
+                        m.modules.update(part for a in n.names for part in a.name.split("."))
+                    elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                        parts = n.value.split(".")
+                        if len(parts) < 20 and all(part.isidentifier() for part in parts):
+                            m.other.update(parts)
                 walk(child, f"{qual}.<locals>.")
             elif isinstance(child, ast.ClassDef):
                 walk(child, f"{prefix}{child.name}.")
@@ -579,17 +611,30 @@ def function_names(source: str) -> dict[str, tuple[set[str], set[str]]]:
     return out
 
 
-def reach(con, repo: Path, change: dict) -> set[str]:
+def reach(con, repo: Path, change: dict, new: tuple[str, ...] = ()) -> set[str]:
     """The tests that entered a function naming something that changed, or a
-    method of a changed class. A changed global is named by the functions of
-    a module whose own global of that name changed (the module that defines
-    it, and each that imported it: the same object, the same change), and by
-    any function that gets at the name another way: as an attribute, as a
-    string, by an import of its own. A module the snapshots did not compare
-    (imported only while a test runs) may hold any of them under its name. A
-    file that cannot be read reaches everything that entered it."""
-    names = set(change["names"])
-    anywhere = set(change["anywhere"])
+    method of a changed class.
+
+    A changed global is the same object in the module that defines it and in
+    each that imported it, so their globals of that name change together.
+    A function names it when it reads that name in such a module, when it
+    imports it itself from one (or from a module that hands names out on
+    request, or one the snapshots did not compare), or when it gets at the
+    name as an attribute or a string, whatever module it is in. A module the
+    snapshots did not compare (imported only while a test runs) may hold any
+    changed global under its name. The name of a changed class, and of
+    whatever holds one, means it everywhere. A file that cannot be read
+    reaches everything that entered it.
+
+    `new`: Python files that did not exist before. What importing one built
+    is in the change already, under the globals of whoever imported it; what
+    is left is a function that loads the module while a test runs, and that
+    names it to do so."""
+    from prongs import units
+
+    new_names = {module_name(path) for path in new}
+    names = set(change["names"]) | new_names
+    anywhere = set(change["anywhere"]) | new_names
     compared = set(change["compared"])
     classes: dict[str, set[str]] = {}
     for cls in change["classes"]:
@@ -600,6 +645,34 @@ def reach(con, repo: Path, change: dict) -> set[str]:
     own: dict[str, set[str]] = {}
     for path, name in change["globals"]:
         own.setdefault(path, set()).add(name)
+    sources: dict[str, str | None] = {}
+
+    def source(path: str) -> str | None:
+        if path not in sources:
+            try:
+                sources[path] = (repo / path).read_text()
+            except (OSError, UnicodeDecodeError):
+                sources[path] = None
+        return sources[path]
+
+    @functools.cache
+    def hands_out(path: str) -> bool:
+        """Whether a module answers for names it does not hold (a module
+        __getattr__), or cannot be read to tell."""
+        src = source(path)
+        return src is None or "__getattr__" in src
+
+    @functools.cache
+    def found_at(where: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(f for f in compared if any(units.matches(c, f) for c in where))
+
+    def imports_it(where: tuple[str, ...], name: str) -> bool:
+        if name not in names:
+            return False
+        files = found_at(where)
+        return (name in anywhere or not files
+                or any(name in own.get(f, ()) or hands_out(f) for f in files))
+
     by_file: dict[str, list[tuple[int, str]]] = {}
     for fid, path, qual in con.execute(
             "SELECT fn.id, f.path, fn.qualname FROM funcs fn JOIN files f ON f.id = fn.file_id"):
@@ -608,20 +681,22 @@ def reach(con, repo: Path, change: dict) -> set[str]:
     for path, funcs in by_file.items():
         if not path.endswith(".py"):
             continue
-        try:
-            mentioned = function_names((repo / path).read_text())
-        except (OSError, UnicodeDecodeError):
+        src = source(path)
+        if src is None:
             hit += [fid for fid, _ in funcs]
             continue
+        mentioned = function_names(src, path)
         here = classes.get(path, set())
         mine = own.get(path, set())
         as_they_are = anywhere | mine if path in compared else names
         for fid, qual in funcs:
             if qual not in mentioned:
                 continue  # a module or class body: it ran at import
-            bare, other = mentioned[qual]
-            if (bare & as_they_are or other & names or qual.split(".", 1)[0] in mine
-                    or any(qual.startswith(c + ".") for c in here)):
+            m = mentioned[qual]
+            if (m.bare & as_they_are or m.other & names or m.modules & new_names
+                    or qual.split(".", 1)[0] in mine
+                    or any(qual.startswith(c + ".") for c in here)
+                    or any(imports_it(where, name) for where, name in m.imports)):
                 hit.append(fid)
     tests: set[str] = set()
     for i in range(0, len(hit), 500):

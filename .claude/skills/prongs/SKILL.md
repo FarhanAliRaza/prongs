@@ -74,7 +74,7 @@ Selection reasons you will see under `selected_by_reason`:
 | `recent status change` | the outcome flipped within the last `history_window` rollups |
 | `unmapped test (conservative)` | the map holds no dependency evidence for it |
 
-`mode: "run_all"` happens for a changed `conftest.py`, a changed tracked non-Python file no test was seen reading, module-level or import-time code in a production module, a file that did not exist when the map was recorded, or a map more than `max_map_age` commits behind HEAD.
+`mode: "run_all"` happens for a changed `conftest.py`, a changed tracked non-Python file no test was seen reading, module-level or import-time code in a production module, a Python file that did not exist when the map was recorded (with `import_state` on: only one the suite loads by discovery, with no import statement naming it), or a map more than `max_map_age` commits behind HEAD.
 Files that cannot affect tests are never a change: `*.md`, `*.rst`, `*.txt`, `*.lock`, `py.typed`, `docs/`, `.github/`, `.gitignore`, `LICENSE`.
 
 A file is compared by its code, not its lines, so these select nothing: formatting and comments, reordered imports, a new plain function or constant or import that nothing referred to before, and a removed import nothing uses.

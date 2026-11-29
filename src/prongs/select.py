@@ -295,6 +295,7 @@ class Analysis:
     code_changed: bool = False   # production Python changed: unrecorded processes may run it
     files_changed: bool = False  # a non-Python file changed: any started program may read it
     additive: dict[str, list[str]] = field(default_factory=dict)  # file -> unobserved bindings
+    new_files: list[str] = field(default_factory=list)  # Python files no evidence tree had
 
 
 def _brief(run: dict | None) -> dict | None:
@@ -526,8 +527,14 @@ class RepoProject:
 
     @staticmethod
     def _stem(path: str) -> str:
-        p = Path(path)
-        return p.parent.name if p.name == "__init__.py" else p.stem
+        return state.module_name(path)
+
+    def imported(self, path: str) -> bool:
+        """Whether an import statement somewhere in the project loads a file."""
+        return any(
+            path in self.loads(f, imp, None)
+            for f in self.grep("-w", "-F", "-e", self._stem(path)) if f != path
+            for imp in self.imports(f))
 
     def still_imported(self, path: str, node: ast.stmt, alias: ast.alias) -> bool:
         for target in self.loads(path, node, alias):
@@ -1059,6 +1066,7 @@ def unseen_changes(an: "Analysis", seen_funcs: set, seen_files: set, files: Evid
                 an.unseen.setdefault(path, []).append(qual)
     for path in sorted(an.production - seen_files):
         if not files.existed(path):
+            an.new_files.append(path)
             an.run_all_reasons.append(
                 f"changed file not in the map: {path} (it did not exist when the map's "
                 "evidence was recorded)"
@@ -1263,7 +1271,7 @@ def select(db_path: Path, repo: Path, base: str | None = None, head: str | None 
                     | {f.stem for f in journal.pending_all(jdir)})
     state_bases: list | None = None
     if (run_all_reasons and head is None and config.import_state(repo) == "select"
-            and all(r.startswith(state.REASONS) for r in run_all_reasons)):
+            and all(r.startswith((*state.REASONS, state.NEW_FILE)) for r in run_all_reasons)):
         keys = {r["id"]: r["journal_key"] for r in contributing}
         state_bases = []
         for tree, an in zip(trees, analyses):
@@ -1373,11 +1381,21 @@ def select(db_path: Path, repo: Path, base: str | None = None, head: str | None 
         elif blind:
             run_all_reasons.append(
                 "no import-state snapshot covers " + ", ".join(blind))
+        elif discovered := sorted({
+                path for an in analyses for path in an.new_files
+                if path in got["snapshot"]["modules"] and not project.imported(path)}):
+            # discovery (a plugin directory, Django's admin.py): the module
+            # is there for something outside the project to find, and what
+            # that makes of it is in no project global
+            run_all_reasons += [
+                f"new file loaded while the suite is collected, by no import statement: {path}"
+                for path in discovered]
         else:
             import_state = {"overrode": run_all_reasons, "trees": []}
+            new_files = {id(tree): tuple(an.new_files) for tree, an in zip(trees, analyses)}
             for tree, snap in state_bases:
                 change = state.diff(snap, got["snapshot"])
-                for t in state.reach(con, repo, change):
+                for t in state.reach(con, repo, change, new_files[id(tree)]):
                     if t in all_tests and (tree.run_ids is None
                                            or all_tests[t][1] in tree.run_ids
                                            or all_tests[t][1] not in known_runs):

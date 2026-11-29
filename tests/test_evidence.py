@@ -314,13 +314,23 @@ def test_a_changed_global_is_reached_through_its_own_name_not_a_namesake(tables)
                  "def by_name():\n    return TABLE['k']\n\n\n"
                  "def by_attribute():\n    return tables.TABLE['k']\n\n\n"
                  "def by_local_import():\n    from pkg.tables import TABLE as table\n\n"
-                 "    return table['k']\n")
+                 "    return table['k']\n\n\n"
+                 "def by_lazy_module():\n    from pkg.lazy import TABLE\n\n"
+                 "    return TABLE['k']\n")
+    tables.write("pkg/elsewhere.py", "def namesake_by_local_import():\n"
+                 "    from pkg.namesake import TABLE\n\n    return TABLE['k']\n")
+    # a module that hands out another's globals on request holds none itself
+    tables.write("pkg/lazy.py", "def __getattr__(name):\n    from pkg import tables\n\n"
+                 "    return getattr(tables, name)\n")
     tables.write("pkg/late.py", "from pkg.tables import TABLE\n\n\ndef late():\n    return TABLE['k']\n")
-    tables.write("tests/test_u.py", "from pkg import namesake, user\n\n\n"
+    tables.write("tests/test_u.py", "from pkg import elsewhere, namesake, user\n\n\n"
                  "def test_namesake():\n    assert namesake.own() == 1\n\n\n"
                  "def test_by_name():\n    assert user.by_name() == 1\n\n\n"
                  "def test_by_attribute():\n    assert user.by_attribute() == 1\n\n\n"
                  "def test_by_local_import():\n    assert user.by_local_import() == 1\n\n\n"
+                 "def test_by_lazy_module():\n    assert user.by_lazy_module() == 1\n\n\n"
+                 "def test_namesake_by_local_import():\n"
+                 "    assert elsewhere.namesake_by_local_import() == 1\n\n\n"
                  "def test_late():\n    from pkg import late\n\n    assert late.late() == 1\n")
     tables.commit("users of TABLE, and a namesake")
     assert tables.record().returncode == 0
@@ -330,12 +340,71 @@ def test_a_changed_global_is_reached_through_its_own_name_not_a_namesake(tables)
     assert sorted(t for t, why in sel["selected"].items()
                   if why == "reaches import-time state that changed") == [
         "tests/test_t.py::test_lookup", "tests/test_u.py::test_by_attribute",
-        "tests/test_u.py::test_by_local_import", "tests/test_u.py::test_by_name",
-        "tests/test_u.py::test_late"]
-    assert "tests/test_u.py::test_namesake" not in sel["selected"]
+        "tests/test_u.py::test_by_lazy_module", "tests/test_u.py::test_by_local_import",
+        "tests/test_u.py::test_by_name", "tests/test_u.py::test_late"]
+    assert not {"tests/test_u.py::test_namesake", "tests/test_u.py::test_namesake_by_local_import"
+                } & set(sel["selected"])
     # each of them does fail on the change: none was selected for nothing
     run = tables.cli("run", "--no-record", code=1)
-    assert run["summary"]["failed"] == 5
+    assert run["summary"]["failed"] == 6
+
+
+NEW_FILE = "changed file not in the map: {} (it did not exist when the map's evidence was recorded)"
+
+
+def reached(sel: dict) -> list[str]:
+    return sorted(t for t, why in sel["selected"].items()
+                  if why == "reaches import-time state that changed")
+
+
+def test_a_new_module_is_reached_through_whoever_loads_it(tables):
+    # speed() loads an optional module by name while a test runs
+    tables.write("pkg/optional.py", "import importlib\n\n\ndef speed():\n    try:\n"
+                 "        return importlib.import_module('pkg.fast').SPEED\n"
+                 "    except ImportError:\n        return 1\n")
+    tables.write("tests/test_o.py", "from pkg import optional\n\n\ndef test_speed():\n"
+                 "    assert optional.speed() == 1\n")
+    tables.commit("an optional module")
+    assert tables.record().returncode == 0
+    # a new module nothing loads: no test can tell
+    tables.write("pkg/unused.py", "X = 1\n")
+    sel = tables.select()
+    assert (sel["mode"], reached(sel)) == ("select", [])
+    assert sel["import_state"] == {
+        "overrode": [NEW_FILE.format("pkg/unused.py")],
+        "trees": [{"globals": 0, "classes": 0, "holders": 0, "names": []}]}
+    # one a changed module imports: the tests that reach what it changed there
+    tables.write("pkg/limits.py", "LIMIT = 2\n")
+    tables.edit("pkg/tables.py", "TABLE = {'k': 1}", "TABLE = {'k': LIMIT}")
+    tables.edit("pkg/tables.py", "from pkg.mod import build\n",
+                "from pkg.limits import LIMIT\nfrom pkg.mod import build\n")
+    sel = tables.select()
+    assert (sel["mode"], reached(sel)) == ("select", ["tests/test_t.py::test_lookup"])
+    assert sel["import_state"]["overrode"] == [
+        NEW_FILE.format("pkg/limits.py"), NEW_FILE.format("pkg/unused.py"),
+        "module-level change in import-time file: pkg/tables.py"]
+    # one an unchanged function loads by its name
+    tables.write("pkg/fast.py", "SPEED = 9\n")
+    sel = tables.select()
+    assert (sel["mode"], reached(sel)) == (
+        "select", ["tests/test_o.py::test_speed", "tests/test_t.py::test_lookup"])
+    assert tables.cli("run", "--no-record", code=1)["summary"]["failed"] == 2
+
+
+def test_a_new_module_loaded_by_no_import_statement_runs_everything(tables):
+    # discovery (Django's admin.py, a plugin directory): the package loads
+    # what it finds under a computed name while the suite is collected.
+    # Nothing in the project says who the new module is for
+    tables.write("pkg/__init__.py", "import importlib\n\ntry:\n"
+                 "    importlib.import_module(__name__ + '.admin')\n"
+                 "except ImportError:\n    pass\n")
+    tables.commit("discovery")
+    assert tables.record().returncode == 0
+    tables.write("pkg/admin.py", "REGISTERED = True\n")
+    sel = tables.select()
+    assert (sel["mode"], sel["reasons"]) == ("run_all", [
+        NEW_FILE.format("pkg/admin.py"),
+        "new file loaded while the suite is collected, by no import statement: pkg/admin.py"])
 
 
 def test_a_changed_import_time_function_selects_by_what_it_built(tables):

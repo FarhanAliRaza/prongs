@@ -107,7 +107,7 @@ Each selected test carries a reason:
 
 Some changes run everything (`mode: "run_all"`).
 These include a changed `conftest.py`, a changed tracked non-Python file no test was seen reading, and module-level or import-time code in a production module.
-A new file that did not exist when the map was recorded also runs everything.
+A new Python file that did not exist when the map was recorded also runs everything, unless `import_state` is on (see below).
 Files that cannot affect test outcomes are never a change: `*.md`, `*.rst`, `*.txt`, `*.lock`, `py.typed`, `docs/`, `.github/`, `.gitignore` and `LICENSE`.
 Add your own with glob patterns, matched against the path and against the file name:
 
@@ -192,6 +192,8 @@ With `import_state = true`, prongs compares what import *produced* instead.
 - A recorded run stores a fingerprint of every project module global and every project class attribute, taken after collection in a fresh process. Functions are fingerprinted without their code, since a changed body is found by the tests that enter it.
 - When a change would run everything only for an import-time reason, the suite is collected once (nothing runs) and fingerprinted again.
 - Selected are the tests the other rules select, plus those that can reach what changed: tests that entered a function whose source names a changed global, a changed class or one of its subclasses, or anything that holds a changed class or an instance of one; and tests that entered a method of a changed class.
+- A changed global is reached by its bare name only in a module whose own global of that name changed (the module that defines it, and each that imported it). An attribute, a string, or a function's own import of that name reaches it from any module.
+- A new Python file is answered the same way. What importing it built shows in the globals of whoever imported it, and a function that loads it while a test runs has to name it. If the suite loads the new file while it is collected and no import statement in the project names it (discovery: a plugin directory, Django's `admin.py`), everything runs.
 - A changed function body that leaves import's result as it was selects only the tests that enter the function.
 - If the tree does not import, everything runs and reports the error.
 
