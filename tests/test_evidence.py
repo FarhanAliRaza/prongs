@@ -303,6 +303,41 @@ def test_changed_module_level_data_selects_the_tests_that_reach_it(tables):
     assert run["summary"]["failed"] == 1 and run["selection"]["mode"] == "select"
 
 
+def test_a_changed_global_is_reached_through_its_own_name_not_a_namesake(tables):
+    # TABLE of pkg/tables.py changes. Another module has a TABLE of its own:
+    # the function that reads that one reaches nothing that changed. The ways
+    # to the changed one all select: imported by name, as an attribute of the
+    # module, imported inside a function, and from a module that is only
+    # imported while a test runs (no snapshot ever saw its globals)
+    tables.write("pkg/namesake.py", "TABLE = {'k': 1}\n\n\ndef own():\n    return TABLE['k']\n")
+    tables.write("pkg/user.py", "from pkg import tables\nfrom pkg.tables import TABLE\n\n\n"
+                 "def by_name():\n    return TABLE['k']\n\n\n"
+                 "def by_attribute():\n    return tables.TABLE['k']\n\n\n"
+                 "def by_local_import():\n    from pkg.tables import TABLE as table\n\n"
+                 "    return table['k']\n")
+    tables.write("pkg/late.py", "from pkg.tables import TABLE\n\n\ndef late():\n    return TABLE['k']\n")
+    tables.write("tests/test_u.py", "from pkg import namesake, user\n\n\n"
+                 "def test_namesake():\n    assert namesake.own() == 1\n\n\n"
+                 "def test_by_name():\n    assert user.by_name() == 1\n\n\n"
+                 "def test_by_attribute():\n    assert user.by_attribute() == 1\n\n\n"
+                 "def test_by_local_import():\n    assert user.by_local_import() == 1\n\n\n"
+                 "def test_late():\n    from pkg import late\n\n    assert late.late() == 1\n")
+    tables.commit("users of TABLE, and a namesake")
+    assert tables.record().returncode == 0
+    tables.edit("pkg/tables.py", "TABLE = {'k': 1}", "TABLE = {'k': 2}")
+    sel = tables.select()
+    assert sel["mode"] == "select"
+    assert sorted(t for t, why in sel["selected"].items()
+                  if why == "reaches import-time state that changed") == [
+        "tests/test_t.py::test_lookup", "tests/test_u.py::test_by_attribute",
+        "tests/test_u.py::test_by_local_import", "tests/test_u.py::test_by_name",
+        "tests/test_u.py::test_late"]
+    assert "tests/test_u.py::test_namesake" not in sel["selected"]
+    # each of them does fail on the change: none was selected for nothing
+    run = tables.cli("run", "--no-record", code=1)
+    assert run["summary"]["failed"] == 5
+
+
 def test_a_changed_import_time_function_selects_by_what_it_built(tables):
     # build() runs while pkg/tables.py is imported: OTHER holds what it
     # returned, and test_other reads OTHER without ever entering build()

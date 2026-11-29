@@ -459,7 +459,9 @@ def stored(snap: dict, vol: dict) -> dict:
 def diff(base: dict, now: dict) -> dict:
     """What import produces differently now: {'globals': [[path, name]],
     'classes': [key] (changed, or inheriting from one that did), 'names':
-    the identifiers a test would use to reach any of it}."""
+    the identifiers a test would use to reach any of it, 'anywhere': those
+    of them that mean it in whatever module they are read (a changed class,
+    whatever holds one), 'compared': the modules both snapshots hold}."""
     vol = base.get("volatile") or {"globals": {}, "classes": {}}
     both = _both(base, now)
     changed: list[list[str]] = []
@@ -510,7 +512,8 @@ def diff(base: dict, now: dict) -> dict:
         if grown == classes:
             break
         classes = grown
-    names |= {key.split("::", 1)[1].rsplit(".", 1)[-1] for key in classes}
+    anywhere = {key.split("::", 1)[1].rsplit(".", 1)[-1] for key in classes}
+    names |= anywhere
     # whatever holds a changed class, or an instance of one, by a name
     holders = 0
     for snap in (base, now):
@@ -518,18 +521,21 @@ def diff(base: dict, now: dict) -> dict:
         for path, refs in snap["refs"].items():
             if path in both:
                 for name, rid in refs.items():
-                    if hit[rid] and name not in names:
-                        names.add(name)
-                        holders += 1
+                    if hit[rid]:
+                        anywhere.add(name)
+                        if name not in names:
+                            names.add(name)
+                            holders += 1
         for key, c in snap["classes"].items():
             if key.split("::", 1)[0] in both:
                 for attr, rid in c["refs"].items():
                     if hit[rid] and not (attr.startswith("__") and attr.endswith("__")):
+                        anywhere.add(attr)
                         if attr not in names:
                             names.add(attr)
                             holders += 1
     return {"globals": changed, "classes": sorted(classes), "names": sorted(names),
-            "holders": holders}
+            "anywhere": sorted(anywhere), "compared": sorted(both), "holders": holders}
 
 
 def summary(change: dict) -> dict:
@@ -538,28 +544,31 @@ def summary(change: dict) -> dict:
             "holders": change["holders"], "names": change["names"][:20]}
 
 
-def function_names(source: str) -> dict[str, set[str]]:
-    """qualname -> every identifier its body mentions: names, attributes and
-    strings that are identifiers (getattr(x, "name"))."""
+def function_names(source: str) -> dict[str, tuple[set[str], set[str]]]:
+    """qualname -> (the names its body reads as they are, every identifier
+    it gets at some other way: attributes, strings that are identifiers
+    (getattr(x, "name")), and what it imports itself)."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
         return {}
-    out: dict[str, set[str]] = {}
+    out: dict[str, tuple[set[str], set[str]]] = {}
 
     def walk(node, prefix: str) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 qual = prefix + child.name
-                names = out.setdefault(qual, set())
+                bare, other = out.setdefault(qual, (set(), set()))
                 for n in ast.walk(child):
                     if isinstance(n, ast.Name):
-                        names.add(n.id)
+                        bare.add(n.id)
                     elif isinstance(n, ast.Attribute):
-                        names.add(n.attr)
+                        other.add(n.attr)
+                    elif isinstance(n, ast.ImportFrom):
+                        other.update(a.name for a in n.names)
                     elif (isinstance(n, ast.Constant) and isinstance(n.value, str)
                           and n.value.isidentifier()):
-                        names.add(n.value)
+                        other.add(n.value)
                 walk(child, f"{qual}.<locals>.")
             elif isinstance(child, ast.ClassDef):
                 walk(child, f"{prefix}{child.name}.")
@@ -572,17 +581,22 @@ def function_names(source: str) -> dict[str, set[str]]:
 
 def reach(con, repo: Path, change: dict) -> set[str]:
     """The tests that entered a function naming something that changed, or a
-    method of a changed class. A file that cannot be read reaches everything
-    that entered it."""
+    method of a changed class. A changed global is named by the functions of
+    a module whose own global of that name changed (the module that defines
+    it, and each that imported it: the same object, the same change), and by
+    any function that gets at the name another way: as an attribute, as a
+    string, by an import of its own. A module the snapshots did not compare
+    (imported only while a test runs) may hold any of them under its name. A
+    file that cannot be read reaches everything that entered it."""
     names = set(change["names"])
+    anywhere = set(change["anywhere"])
+    compared = set(change["compared"])
     classes: dict[str, set[str]] = {}
     for cls in change["classes"]:
         path, qual = cls.split("::", 1)
         classes.setdefault(path, set()).add(qual)
     # a changed global that is a function (a default, a closure, a mark): the
     # tests that enter it
-    for path, name in change["globals"]:
-        classes.setdefault(path, set())
     own: dict[str, set[str]] = {}
     for path, name in change["globals"]:
         own.setdefault(path, set()).add(name)
@@ -601,10 +615,12 @@ def reach(con, repo: Path, change: dict) -> set[str]:
             continue
         here = classes.get(path, set())
         mine = own.get(path, set())
+        as_they_are = anywhere | mine if path in compared else names
         for fid, qual in funcs:
             if qual not in mentioned:
                 continue  # a module or class body: it ran at import
-            if (mentioned[qual] & names or qual.split(".", 1)[0] in mine
+            bare, other = mentioned[qual]
+            if (bare & as_they_are or other & names or qual.split(".", 1)[0] in mine
                     or any(qual.startswith(c + ".") for c in here)):
                 hit.append(fid)
     tests: set[str] = set()
