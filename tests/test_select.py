@@ -333,3 +333,23 @@ def test_the_tests_of_another_suite_are_not_this_ones(repo):
     repo.write("conftest.py", "import os\n")
     out = repo.cli("affected")
     assert (out["mode"], out["run_all_reasons"]) == ("run_all", ["conftest changed: conftest.py"])
+
+
+def test_a_deleted_test_file_takes_its_evidence_with_it(repo):
+    # main moves on: a test file is deleted, then a module-level line
+    # changes. Each commit gets its full recorded run. A later change is
+    # compared with the newest run's tree alone: the deleted file's tests
+    # are no reason to keep diffing against the commit that last ran them
+    repo.write("tests/test_old.py", "from pkg.mod import a\n\n\ndef test_old():\n    assert a() == 1\n")
+    repo.commit("a test file that will go")
+    assert repo.record().returncode == 0
+    (repo.path / "tests/test_old.py").unlink()
+    repo.commit("gone")
+    assert repo.record().returncode == 0
+    repo.edit("pkg/mod.py", "def a():", "LIMIT = 3\n\n\ndef a():")
+    newest = repo.commit("a module-level line")
+    assert repo.record().returncode == 0
+    repo.edit("pkg/mod.py", "return 2", "return 2 * 1")
+    sel = repo.select()
+    assert [t["commit"] for t in sel["evidence"]["trees"]] == [newest[:8]]
+    assert (sel["mode"], sel["targets"]) == ("select", [T_C, T_B])

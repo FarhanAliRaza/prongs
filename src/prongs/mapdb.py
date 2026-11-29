@@ -548,13 +548,15 @@ def last_full_run(con: sqlite3.Connection) -> dict | None:
     return _run_dict(row) if row else None
 
 
-def contributing_runs(con: sqlite3.Connection) -> list[dict]:
+def contributing_runs(con: sqlite3.Connection, holding: set[int] | None = None) -> list[dict]:
     """Runs whose coverage evidence is still live: the last full run and every
     own coverage run after it (or every own coverage run, if no full run has
     been recorded), plus any older run that is still some live test's
     `deps_run` (a module that did not collect in the full run keeps its
-    earlier evidence). Results-only and foreign runs carry no evidence to
-    diff against."""
+    earlier evidence). With `holding` (the `deps_run`s of the tests that can
+    still be run), only those older runs: a deleted test file's tests keep
+    their rows, and are no reason to diff against the commit that last ran
+    them. Results-only and foreign runs carry no evidence to diff against."""
     full = last_full_run(con)
     q = f"SELECT {', '.join(RUN_COLUMNS)} FROM runs WHERE lineage='own' AND mode != 'results'"
     params: tuple = ()
@@ -565,7 +567,7 @@ def contributing_runs(con: sqlite3.Connection) -> list[dict]:
     ids = {r["id"] for r in live}
     older = [r for (r,) in con.execute(
         "SELECT DISTINCT deps_run FROM tests WHERE retired_run IS NULL AND deps_run IS NOT NULL"
-    ) if r not in ids]
+    ) if r not in ids and (holding is None or r in holding)]
     if older:
         placeholders = ",".join("?" * len(older))
         extra = [_run_dict(r) for r in con.execute(

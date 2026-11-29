@@ -96,3 +96,16 @@ def test_code_run_at_start_up_is_import_time_evidence(repo):
     sel = repo.select()
     assert sel["mode"] == "run_all"
     assert sel["reasons"] == ["module-level change in import-time file: pkg/settings.py"]
+
+
+def test_a_run_of_the_whole_suite_is_a_full_run(repo):
+    # no testpaths, two suites: the paths the `suite` setting names are all
+    # there is to this map, so a run that covers them is a full run, and the
+    # next one replaces its evidence instead of piling a tree on top
+    repo.write("pyproject.toml", '[tool.prongs]\nsuite = ["tests"]\n')
+    repo.write("other/test_o.py", "def test_o():\n    assert False\n")
+    repo.commit("another suite")
+    assert repo.record("tests").returncode == 0
+    assert repo.record("tests/test_m.py").returncode == 0
+    assert repo.record().returncode == 1  # more than the suite, with other/'s failure
+    assert [r[1] for r in repo.runs()] == ["full", "partial", "full"]
