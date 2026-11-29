@@ -451,6 +451,35 @@ def test_a_changed_class_selects_whoever_holds_it(tables):
     assert "tests/test_s.py::test_unrelated" not in sel["selected"]
 
 
+def test_what_holds_a_changed_class_is_not_any_variable_of_that_name(tables):
+    # Shape changes. DEFAULT (a global) and Box.corner (a class attribute)
+    # hold instances of it. A function with a local variable called corner or
+    # DEFAULT holds neither; one that reads the attribute, or the global where
+    # a module has it, does
+    tables.write("pkg/shapes.py", "class Shape:\n    sides = 4\n\n\nDEFAULT = Shape()\n\n\n"
+                 "class Box:\n    corner = Shape()\n\n\n"
+                 "def default_sides():\n    return DEFAULT.sides\n")
+    tables.write("pkg/users.py", "from pkg import shapes\nfrom pkg.shapes import DEFAULT\n\n\n"
+                 "def imported_global():\n    return DEFAULT.sides\n\n\n"
+                 "def attribute():\n    return shapes.Box().corner.sides\n")
+    tables.write("pkg/locals.py", "def local_names():\n    corner = 4\n    DEFAULT = 0\n"
+                 "    return corner + DEFAULT\n")
+    tables.write("tests/test_s.py", "from pkg import locals, shapes, users\n\n\n"
+                 "def test_default():\n    assert shapes.default_sides() == 4\n\n\n"
+                 "def test_imported_global():\n    assert users.imported_global() == 4\n\n\n"
+                 "def test_attribute():\n    assert users.attribute() == 4\n\n\n"
+                 "def test_local_names():\n    assert locals.local_names() == 4\n")
+    tables.commit("shapes, and who holds one")
+    assert tables.record().returncode == 0
+    tables.edit("pkg/shapes.py", "sides = 4", "sides = 5")
+    sel = tables.select()
+    assert sel["import_state"]["trees"] == [
+        {"globals": 0, "classes": 1, "holders": 2, "names": ["DEFAULT", "Shape", "corner"]}]
+    assert reached(sel) == ["tests/test_s.py::test_attribute", "tests/test_s.py::test_default",
+                            "tests/test_s.py::test_imported_global"]
+    assert tables.cli("run", "--no-record", code=1)["summary"]["failed"] == 3
+
+
 def test_import_state_in_shadow_runs_everything_and_reports(tables):
     tables.write("pyproject.toml", tables.read("pyproject.toml").replace(
         "import_state = true", 'import_state = "shadow"\ninert = ["pyproject.toml"]'))

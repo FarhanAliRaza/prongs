@@ -468,9 +468,11 @@ def stored(snap: dict, vol: dict) -> dict:
 def diff(base: dict, now: dict) -> dict:
     """What import produces differently now: {'globals': [[path, name]],
     'classes': [key] (changed, or inheriting from one that did), 'names':
-    the identifiers a test would use to reach any of it, 'anywhere': those
-    of them that mean it in whatever module they are read (a changed class,
-    whatever holds one), 'compared': the modules both snapshots hold}."""
+    the identifiers a test would use to reach any of it, 'anywhere': the
+    names of the changed classes, 'held': [[path, name]], the globals that
+    hold a changed class or an instance of one (the class attributes that
+    do are in 'names': an attribute is never read as a plain name),
+    'compared': the modules both snapshots hold}."""
     vol = base.get("volatile") or {"globals": {}, "classes": {}}
     both = _both(base, now)
     changed: list[list[str]] = []
@@ -525,13 +527,14 @@ def diff(base: dict, now: dict) -> dict:
     names |= anywhere
     # whatever holds a changed class, or an instance of one, by a name
     holders = 0
+    held: set[tuple[str, str]] = set()
     for snap in (base, now):
         hit = [bool(classes.intersection(r)) for r in snap["refsets"]]
         for path, refs in snap["refs"].items():
             if path in both:
                 for name, rid in refs.items():
                     if hit[rid]:
-                        anywhere.add(name)
+                        held.add((path, name))
                         if name not in names:
                             names.add(name)
                             holders += 1
@@ -539,12 +542,12 @@ def diff(base: dict, now: dict) -> dict:
             if key.split("::", 1)[0] in both:
                 for attr, rid in c["refs"].items():
                     if hit[rid] and not (attr.startswith("__") and attr.endswith("__")):
-                        anywhere.add(attr)
                         if attr not in names:
                             names.add(attr)
                             holders += 1
     return {"globals": changed, "classes": sorted(classes), "names": sorted(names),
-            "anywhere": sorted(anywhere), "compared": sorted(both), "holders": holders}
+            "anywhere": sorted(anywhere), "held": sorted(map(list, held)),
+            "compared": sorted(both), "holders": holders}
 
 
 def summary(change: dict) -> dict:
@@ -616,15 +619,18 @@ def reach(con, repo: Path, change: dict, new: tuple[str, ...] = ()) -> set[str]:
     method of a changed class.
 
     A changed global is the same object in the module that defines it and in
-    each that imported it, so their globals of that name change together.
-    A function names it when it reads that name in such a module, when it
-    imports it itself from one (or from a module that hands names out on
-    request, or one the snapshots did not compare), or when it gets at the
-    name as an attribute or a string, whatever module it is in. A module the
-    snapshots did not compare (imported only while a test runs) may hold any
-    changed global under its name. The name of a changed class, and of
-    whatever holds one, means it everywhere. A file that cannot be read
-    reaches everything that entered it.
+    each that imported it, so their globals of that name change together;
+    so it is with a global that holds a changed class or an instance of one.
+    A function names such a global when it reads that name in a module that
+    has it, when it imports it itself from one (or from a module that hands
+    names out on request, or one the snapshots did not compare), or when it
+    gets at the name as an attribute or a string, whatever module it is in.
+    A class attribute that holds a changed class is read as an attribute or
+    a string, never as a plain name: a local variable called the same holds
+    nothing. A module the snapshots did not compare (imported only while a
+    test runs) may hold any of it under its name. The name of a changed
+    class means it everywhere. A file that cannot be read reaches everything
+    that entered it.
 
     `new`: Python files that did not exist before. What importing one built
     is in the change already, under the globals of whoever imported it; what
@@ -645,6 +651,9 @@ def reach(con, repo: Path, change: dict, new: tuple[str, ...] = ()) -> set[str]:
     own: dict[str, set[str]] = {}
     for path, name in change["globals"]:
         own.setdefault(path, set()).add(name)
+    has: dict[str, set[str]] = {p: set(n) for p, n in own.items()}  # and what holds a changed class
+    for path, name in change["held"]:
+        has.setdefault(path, set()).add(name)
     sources: dict[str, str | None] = {}
 
     def source(path: str) -> str | None:
@@ -671,7 +680,7 @@ def reach(con, repo: Path, change: dict, new: tuple[str, ...] = ()) -> set[str]:
             return False
         files = found_at(where)
         return (name in anywhere or not files
-                or any(name in own.get(f, ()) or hands_out(f) for f in files))
+                or any(name in has.get(f, ()) or hands_out(f) for f in files))
 
     by_file: dict[str, list[tuple[int, str]]] = {}
     for fid, path, qual in con.execute(
@@ -688,7 +697,7 @@ def reach(con, repo: Path, change: dict, new: tuple[str, ...] = ()) -> set[str]:
         mentioned = function_names(src, path)
         here = classes.get(path, set())
         mine = own.get(path, set())
-        as_they_are = anywhere | mine if path in compared else names
+        as_they_are = anywhere | has.get(path, set()) if path in compared else names
         for fid, qual in funcs:
             if qual not in mentioned:
                 continue  # a module or class body: it ran at import
