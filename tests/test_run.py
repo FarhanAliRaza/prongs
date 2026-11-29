@@ -3,13 +3,17 @@ block that must balance, and failures grouped by root cause."""
 
 from __future__ import annotations
 
-from conftest import T_A, T_B, T_C
+import json
+import re
+
+import pytest
+from conftest import MOD, T_A, T_B, T_C
 
 from prongs.__main__ import exception_line, group_failures
 
 
 def test_selected_run_balances_its_books(recorded):
-    recorded.edit("pkg/mod.py", "return 2", "return 2  # edited")
+    recorded.edit("pkg/mod.py", "return 2", "return 2 * 1")
     out = recorded.cli("run")
     assert out["summary"]["status"] == "passed"
     assert out["conservation"] == {
@@ -69,7 +73,7 @@ def test_without_a_map_everything_runs_and_the_run_builds_the_map(repo):
     assert out["summary"]["ran"] == 3 and out["summary"]["recorded"]["scope"] == "full"
     assert out["conservation"]["census"] == "no map: the run's own collection"
     # the next command rolls that run up and selects precisely
-    repo.edit("pkg/mod.py", "return 2", "return 2  # edited")
+    repo.edit("pkg/mod.py", "return 2", "return 2 * 1")
     out = repo.cli("affected")
     assert out["mode"] == "select" and out["tests"] == sorted([T_B, T_C])
 
@@ -197,6 +201,275 @@ def test_run_args_reach_a_cold_run(recorded):
     # an option pytest rejects: the run must fail as an error, proving the
     # arguments reached the in-process pytest, not just the daemon's children
     recorded.env["PRONGS_RUN_ARGS"] = "--no-such-option"
-    recorded.edit("pkg/mod.py", "return 2", "return 2  # edited")
+    recorded.edit("pkg/mod.py", "return 2", "return 2 * 1")
     out = recorded.cli("run", code=2)
     assert out["summary"]["status"] == "error"
+
+
+SHARED = "SEEN = []\n\n\ndef reset():\n    SEEN.clear()\n"
+POLLUTED = (
+    "from pkg import shared\nfrom pkg.mod import a\n\n\n"
+    "def test_polluter():\n    shared.SEEN.append(a())\n\n\n"
+    "def test_cleanup():\n    shared.reset()\n\n\n"
+    "def test_victim():\n    assert a() == 1\n    assert shared.SEEN == []\n"
+)
+VICTIM = "tests/test_p.py::test_victim"
+
+
+@pytest.fixture
+def polluted(repo):
+    """A suite where one test leaves state behind that breaks a later one,
+    unless the test between them (which no change to a() selects) ran."""
+    repo.write("pkg/shared.py", SHARED)
+    repo.write("tests/test_p.py", POLLUTED)
+    repo.commit("a polluter, its cleanup and a victim")
+    p = repo.record()
+    assert p.returncode == 0, p.stdout + p.stderr
+    return repo
+
+
+def test_a_failure_that_passes_without_the_other_selected_tests_is_settled_by_the_suite(polluted):
+    polluted.edit("pkg/mod.py", "return 1", "return 0 + 1")
+    out = polluted.cli("run")
+    # the selected run failed test_victim, which passes alone: the whole
+    # suite, where test_cleanup runs between the two, is what decides
+    assert out["selection"]["mode"] == "run_all" and out["selection"]["run_all_reasons"] == [
+        "1 failure(s) of the selected run passed without the other selected tests: "
+        "the whole suite settles them"]
+    assert out["failures"] == []
+    (entry,) = out["order_dependent"]
+    assert (entry["test"], entry["alone"], entry["suite"]) == (VICTIM, "passed", "passed")
+    assert entry["error"] == "assert [1] == []"
+    s = out["summary"]
+    assert (s["status"], s["failed"], s["order_dependent"], s["ran"]) == ("passed", 0, 1, 6)
+    assert out["selected_run"]["ran"] == 4
+    # both outcomes are in history, on one tree: from now on the test is
+    # flaky, and its retries settle it without the suite
+    assert polluted.cli("affected")["flaky"][VICTIM]["failed"] == 1
+    polluted.edit("pkg/mod.py", "return 0 + 1", "return 1 + 0")
+    again = polluted.cli("run")
+    assert again["selection"]["mode"] == "select" and again["summary"]["status"] == "passed"
+    assert again["summary"]["flaky"]["passed_on_retry"] == 1
+
+
+POLLUTER = "tests/test_p.py::test_polluter"
+
+
+def test_an_order_dependent_test_is_shown_with_the_test_it_fails_after(polluted):
+    # a test that only passes when another did not run before it is a
+    # mistake in the tests, whatever the suite's verdict: the run names it,
+    # and the test that leaves behind what it trips over, where a person
+    # reading the log sees them
+    polluted.edit("pkg/mod.py", "return 1", "return 0 + 1")
+    p = polluted._run("prongs", "run")
+    assert p.returncode == 0, p.stdout + p.stderr
+    (entry,) = json.loads(p.stdout)["order_dependent"]
+    assert (entry["test"], entry["fails_after"], entry["suite"]) == (VICTIM, POLLUTER, "passed")
+    assert re.sub(r" in \d+s\n$", " in Ns\n", p.stderr) == (
+        f"prongs: order-dependent: {VICTIM} fails after {POLLUTER}, passes without it "
+        "and in the whole suite: assert [1] == []\n"
+        "prongs: passed: ran 6 tests (everything: 1 failure(s) of the selected run passed "
+        "without the other selected tests: the whole suite settles them) in Ns\n")
+    # it is flaky from now on (it failed and passed on one tree): the next
+    # time it fails and passes when run again, the run still says so
+    polluted.edit("pkg/mod.py", "return 0 + 1", "return 1 + 0")
+    p = polluted._run("prongs", "run")
+    assert p.returncode == 0, p.stdout + p.stderr
+    tree = json.loads(p.stdout)["flaky"][0]["why"]
+    assert tree.startswith("passed 1x and failed 1x on tree ")
+    assert re.sub(r" in \d+s\n$", " in Ns\n", p.stderr) == (
+        f"prongs: flaky: {VICTIM} failed, then passed when run again: {tree}\n"
+        "prongs: passed: ran 4 of 6 tests (2 not affected by the change) in Ns\n")
+
+
+def test_on_github_actions_a_test_at_fault_is_a_warning_on_its_file(polluted):
+    polluted.edit("pkg/mod.py", "return 1", "return 0 + 1")
+    polluted.env["GITHUB_ACTIONS"] = "true"
+    p = polluted._run("prongs", "run", "--isolate-failures", "1", "--no-record")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert re.sub(r" in \d+s\n$", " in Ns\n", p.stderr) == (
+        f"::warning file=tests/test_p.py,title=Order-dependent test::{VICTIM} fails after "
+        f"{POLLUTER}, passes without it: assert [1] == []\n"
+        "prongs: passed: ran 4 of 6 tests (2 not affected by the change) in Ns\n")
+
+
+def test_each_order_dependent_test_gets_the_test_it_starts_failing_after(repo):
+    # one run finds them all: where it takes two tests to trip one up, it
+    # is the second of them the test starts failing after
+    repo.write("pkg/shared.py", SHARED)
+    repo.write("tests/test_p.py", "from pkg import shared\nfrom pkg.mod import a\n\n\n"
+               "def test_one():\n    shared.SEEN.append(a())\n\n\n"
+               "def test_two():\n    shared.SEEN.append(a())\n\n\n"
+               "def test_cleanup():\n    shared.reset()\n\n\n"
+               "def test_victim():\n    assert a() == 1\n    assert len(shared.SEEN) < 2\n\n\n"
+               "def test_victim_of_one():\n    assert a() == 1\n    assert shared.SEEN == []\n\n\n"
+               "def test_victim_of_one_too():\n    assert a() == 1\n    assert shared.SEEN == []\n")
+    repo.commit("three victims")
+    assert repo.record().returncode == 0
+    repo.edit("pkg/mod.py", "return 1", "return 0 + 1")
+    p = repo._run("prongs", "run", "--isolate-failures", "1", "--no-record")
+    assert p.returncode == 0, p.stdout + p.stderr
+    one, two = "tests/test_p.py::test_one", "tests/test_p.py::test_two"
+    assert [(e["test"].split("::")[1], e["fails_after"]) for e in json.loads(p.stdout)["order_dependent"]] == [
+        ("test_victim", two), ("test_victim_of_one", one), ("test_victim_of_one_too", one)]
+    assert p.stderr.splitlines()[0] == (
+        f"prongs: order-dependent: {VICTIM} fails after {two}, passes without it: assert 2 < 2")
+
+
+def test_a_test_module_whose_import_is_what_trips_a_test_up_is_named(repo):
+    # no test has to run: collecting tests/test_i.py runs its module-level
+    # code, and that is what test_victim meets when test_cleanup is left out
+    repo.write("pkg/shared.py", SHARED)
+    repo.write("tests/test_i.py", "from pkg import shared\nfrom pkg.mod import a\n\n"
+               "shared.SEEN.append(0)\n\n\ndef test_i():\n    assert a() == 1\n")
+    repo.write("tests/test_p.py", "from pkg import shared\nfrom pkg.mod import a\n\n\n"
+               "def test_cleanup():\n    shared.reset()\n\n\n"
+               "def test_victim():\n    assert a() == 1\n    assert shared.SEEN == []\n")
+    repo.commit("a test module that leaves something behind when imported")
+    assert repo.record().returncode == 0
+    repo.edit("pkg/mod.py", "return 1", "return 0 + 1")
+    p = repo._run("prongs", "run", "--isolate-failures", "1", "--no-record")
+    assert p.returncode == 0, p.stdout + p.stderr
+    (entry,) = json.loads(p.stdout)["order_dependent"]
+    assert (entry["test"], entry["fails_after"]) == (VICTIM, "tests/test_i.py")
+    assert p.stderr.splitlines()[0] == (
+        f"prongs: order-dependent: {VICTIM} fails once tests/test_i.py is collected, before "
+        "any test runs, passes without it: assert [0] == []")
+
+
+def test_no_search_for_what_a_test_fails_after_when_asked_not_to(polluted):
+    polluted.edit("pkg/mod.py", "return 1", "return 0 + 1")
+    p = polluted._run("prongs", "run", "--isolate-failures", "1", "--find-polluters", "0")
+    assert p.returncode == 0, p.stdout + p.stderr
+    (entry,) = json.loads(p.stdout)["order_dependent"]
+    assert (entry["test"], entry["alone"]) == (VICTIM, "passed") and "fails_after" not in entry
+    assert re.sub(r" in \d+s\n$", " in Ns\n", p.stderr) == (
+        f"prongs: order-dependent: {VICTIM} fails after other selected tests, passes "
+        "without them: assert [1] == []\n"
+        "prongs: passed: ran 4 of 6 tests (2 not affected by the change) in Ns\n")
+
+
+def test_what_selected_tests_leave_in_the_environment_stays_out_of_later_processes(polluted):
+    # the selected tests run in the process that then starts the others (the
+    # failures alone, the whole suite): a variable a test set and never unset
+    # must not be what those start with, or the suite fails for no change
+    polluted.write("tests/conftest.py", "import os\n\nSTARTED_WITH = os.environ.get('LEAKED')\n")
+    polluted.write("tests/test_p.py", "import os\n\nimport conftest\n" + POLLUTED.replace(
+        "    shared.SEEN.append(a())\n", "    shared.SEEN.append(a())\n    os.environ['LEAKED'] = '1'\n")
+        + "\n\ndef test_started_clean():\n    assert conftest.STARTED_WITH is None\n")
+    polluted.commit("a test that leaks a variable")
+    assert polluted.record().returncode == 0
+    polluted.edit("pkg/mod.py", "return 1", "return 0 + 1")
+    out = polluted.cli("run")
+    (entry,) = out["order_dependent"]
+    assert (entry["test"], entry["alone"], entry["suite"]) == (VICTIM, "passed", "passed")
+    s = out["summary"]
+    assert (s["status"], s["failed"], s["ran"]) == ("passed", 0, 7)
+
+
+def test_a_change_that_makes_one_test_break_another_fails(repo):
+    # no test tidies up here: with the change, test_polluter leaves state
+    # behind in the suite too. test_victim passes alone, and that is no excuse
+    repo.write("pkg/shared.py", "SEEN = []\n\n\ndef note(value):\n    if value != 1:\n"
+               "        SEEN.append(value)\n")
+    repo.write("tests/test_p.py", "from pkg import shared\nfrom pkg.mod import a\n\n\n"
+               "def test_polluter():\n    shared.note(a())\n\n\n"
+               "def test_victim():\n    assert a() in (1, 5)\n    assert shared.SEEN == []\n")
+    repo.commit("a test that pollutes once a() changes")
+    assert repo.record().returncode == 0
+    repo.edit("pkg/mod.py", "return 1", "return 5")
+    out = repo.cli("run", code=1)
+    assert out["selection"]["mode"] == "run_all"
+    (entry,) = out["order_dependent"]
+    assert (entry["test"], entry["alone"], entry["suite"]) == (VICTIM, "passed", "failed")
+    failed = {f["representative"] for f in out["failures"]} | {
+        t for f in out["failures"] for t in f["also_failed"]}
+    assert VICTIM in failed and out["summary"]["status"] == "failed"
+
+
+def test_an_isolated_pass_can_be_taken_at_its_word(polluted):
+    polluted.edit("pkg/mod.py", "return 1", "return 0 + 1")
+    out = polluted.cli("run", "--isolate-failures", "1")
+    assert out["selection"]["mode"] == "select" and out["selection"]["n_selected"] == 4
+    (entry,) = out["order_dependent"]
+    assert (entry["test"], entry["alone"]) == (VICTIM, "passed") and "suite" not in entry
+    s = out["summary"]
+    assert (s["status"], s["failed"], s["order_dependent"]) == ("passed", 0, 1)
+
+
+def test_a_failure_that_also_fails_alone_is_a_failure(polluted):
+    polluted.edit("pkg/mod.py", "return 1", "return 5")
+    out = polluted.cli("run", code=1)
+    assert "order_dependent" not in out
+    assert out["summary"]["status"] == "failed" and out["summary"]["order_dependent"] == 0
+    failed = {f["representative"] for f in out["failures"]} | {
+        t for f in out["failures"] for t in f["also_failed"]}
+    assert VICTIM in failed
+
+
+def test_failures_are_not_rerun_alone_when_asked_not_to(polluted):
+    polluted.edit("pkg/mod.py", "return 1", "return 0 + 1")
+    out = polluted.cli("run", "--isolate-failures", "0", code=1)
+    assert out["summary"]["status"] == "failed" and "order_dependent" not in out
+
+
+UNSTABLE = (
+    "import os\n\nimport pytest\n\nfrom pkg.mod import a, b\n\n\n"
+    "@pytest.mark.parametrize('stamp', ['fixed', str(os.getpid())])\n"
+    "def test_stamp(stamp):\n    assert a() == 1\n\n\n"
+    "@pytest.mark.parametrize('fn', [a, b], ids=[f'a-{os.getpid()}', 'b'])\n"
+    "def test_fn(fn):\n    assert fn() in (1, 2)\n\n\n"
+    "def test_other():\n    assert b() == 2\n"
+)
+
+
+@pytest.fixture
+def unstable(repo):
+    """Tests whose ids carry something that differs in every process."""
+    repo.write("tests/test_u.py", UNSTABLE)
+    repo.commit("parametrized by the process id")
+    p = repo.record()
+    assert p.returncode == 0, p.stdout + p.stderr
+    return repo
+
+
+def test_a_parametrized_test_is_targeted_as_its_function(unstable):
+    unstable.edit("pkg/mod.py", "return 1", "return 0 + 1")
+    sel = unstable.select()
+    assert sum(t.startswith("tests/test_u.py::test_stamp[") for t in sel["selected"]) == 2
+    assert sum(t.startswith("tests/test_u.py::test_fn[a-") for t in sel["selected"]) == 1
+    # never `name[id]`: what the ids were when the map was recorded says
+    # nothing about what they are in the next process
+    assert sel["targets"] == [T_C, T_A, "tests/test_u.py::test_fn", "tests/test_u.py::test_stamp"]
+    assert sel["deselect"] == ["tests/test_u.py::test_fn[b]"]
+
+
+def test_ids_that_changed_since_the_map_run_under_their_new_names(unstable):
+    unstable.edit("pkg/mod.py", "return 1", "return 0 + 1")
+    out = unstable.cli("run")
+    s = out["summary"]
+    assert (s["status"], s["failed"], s["ran"], s["unrun_targets"]) == ("passed", 0, 5, [])
+    c = out["conservation"]
+    # test_stamp[<old pid>] and test_fn[a-<old pid>] ran as their new ids
+    assert (c["conserved"], c["selected"], c["executed"], c["renamed"], c["unplanned"]) == (
+        True, 5, 5, 2, 2)
+
+
+def test_a_run_says_in_one_line_what_it_did(repo):
+    """stdout is the JSON document; the line on stderr is for the log's reader."""
+    def line() -> tuple[int, str]:
+        p = repo._run("prongs", "run")
+        return p.returncode, re.sub(r" in \d+s\n$", " in Ns", p.stderr)
+
+    assert line() == (0, "prongs: passed: ran 3 tests (everything: no coverage map "
+                         "(this run records one)) in Ns")
+    assert line() == (0, "prongs: nothing_to_run: ran 0 of 3 tests "
+                         "(3 not affected by the change) in Ns")
+    repo.edit("pkg/mod.py", "return 2", "return 3")
+    assert line() == (1, "prongs: failed: ran 2 of 3 tests (1 not affected by the change), "
+                         "2 failed in Ns")
+    repo.write("pkg/mod.py", MOD)
+    assert line() == (0, "prongs: passed: ran 2 of 3 tests (1 not affected by the change) in Ns")
+    # a test the change adds is not in the map's count, and is in this one
+    repo.write("tests/test_new.py", "def test_new():\n    assert True\n")
+    assert line() == (0, "prongs: passed: ran 3 of 4 tests (1 not affected by the change) in Ns")

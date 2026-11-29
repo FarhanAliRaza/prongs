@@ -37,7 +37,7 @@ def test_a_fresh_clone_selects_from_a_restored_map(recorded, tmp_path):
     res = job.cli("ci", "restore", str(tmp_path))  # finds the artifact below the path
     assert res["map"]["installed"] is True and res["history"]["missing"] == 0
     assert res["journals"]["known"] == 1  # the map already holds that run
-    job.edit("pkg/mod.py", "return 2", "return 2  # edited")
+    job.edit("pkg/mod.py", "return 2", "return 2 * 1")
     out = job.cli("affected")
     assert out["mode"] == "select" and out["tests"] == sorted([T_B, T_C])
 
@@ -68,7 +68,7 @@ def test_a_pull_requests_merge_checkout_is_deepened_to_the_map(recorded, tmp_pat
     docs(recorded, 2)  # main moves on after the map was saved
     main = recorded.git("rev-parse", "--abbrev-ref", "HEAD")
     recorded.git("checkout", "-q", "-b", "feature")
-    recorded.edit("pkg/mod.py", "return 2", "return 2  # pr")
+    recorded.edit("pkg/mod.py", "return 2", "return 2 * 1")
     recorded.commit("pr edit")
     recorded.git("checkout", "-q", main)
     recorded.git("merge", "-q", "--no-ff", "--no-edit", "feature")
@@ -144,7 +144,7 @@ def test_this_branchs_journals_are_own_evidence_and_save_carries_only_new_ones(
         recorded, tmp_path):
     art1 = tmp_path / "job1"
     recorded.cli("ci", "save", str(art1))
-    recorded.edit("pkg/mod.py", "return 2", "return 2  # edited")
+    recorded.edit("pkg/mod.py", "return 2", "return 2 * 1")
     recorded.commit("edit b")
     # job 2 runs what the edit affects and saves its journal
     job2 = clone(recorded, tmp_path / "clone2")
@@ -160,7 +160,7 @@ def test_this_branchs_journals_are_own_evidence_and_save_carries_only_new_ones(
     out = job3.cli("affected")
     assert out["mode"] == "select" and out["tests"] == [] and len(out["evidence"]["contributing_runs"]) == 2
     # restored files are not this job's: save carries only what job 3 wrote
-    job3.edit("pkg/mod.py", "return 1", "return 1  # edited")
+    job3.edit("pkg/mod.py", "return 1", "return 0 + 1")
     mine = job3.cli("run")["summary"]["recorded"]["journal"]
     assert job3.cli("ci", "save", str(tmp_path / "job3"))["journals"] == [mine]
 
@@ -168,7 +168,7 @@ def test_this_branchs_journals_are_own_evidence_and_save_carries_only_new_ones(
 def test_restore_keeps_a_local_map_that_knows_more(recorded, tmp_path):
     art = tmp_path / "artifact"
     recorded.cli("ci", "save", str(art))
-    recorded.edit("pkg/mod.py", "return 2", "return 2  # edited")
+    recorded.edit("pkg/mod.py", "return 2", "return 2 * 1")
     recorded.cli("run")
     recorded.rollup()
     res = recorded.cli("ci", "restore", str(art))
@@ -210,7 +210,7 @@ def test_a_foreign_journal_never_makes_restore_fetch_history(recorded, tmp_path)
     recorded.cli("ci", "save", str(main_art))
     pr = clone(recorded, tmp_path / "pr")
     pr.cli("ci", "restore", str(main_art))
-    pr.edit("pkg/mod.py", "return 2", "return 2  # pr")
+    pr.edit("pkg/mod.py", "return 2", "return 2 * 1")
     pr.commit("a pull request's commit, pushed nowhere")
     pr.cli("run")
     pr_art = tmp_path / "pr-artifact"
@@ -221,3 +221,40 @@ def test_a_foreign_journal_never_makes_restore_fetch_history(recorded, tmp_path)
     assert len(res["journals"]["foreign"]) == 1
     assert [f["args"][0] for f in res["history"]["fetches"]] == ["--deepen=64"]
     assert res["history"]["still_missing"] == [] and res["warnings"] == []
+
+
+def test_each_configuration_of_one_job_selects_from_its_own_map(repo, tmp_path):
+    """A job that runs the suite once per configuration (plainly, against a
+    service): a test runs other code in each, so each configuration has a
+    state directory and an artifact of its own, outside the checkout."""
+    repo.write("pkg/store.py", "def memory():\n    return 1\n\ndef service():\n    return 2 - 1\n")
+    repo.write("tests/test_store.py",
+               "import os\nfrom pkg import store\n\n"
+               "def test_store():\n"
+               "    assert (store.service if os.environ.get('SERVICE') else store.memory)() == 1\n")
+    repo.commit("store")
+    store = "tests/test_store.py::test_store"
+
+    def configurations(checkout: Path) -> dict[str, Repo]:
+        return {
+            name: Repo(checkout, {"PRONGS_DIR": str(tmp_path / "state" / checkout.name / name), **env})
+            for name, env in (("plain", {}), ("service", {"SERVICE": "1"}))
+        }
+
+    for name, cfg in configurations(repo.path).items():
+        p = cfg.record()
+        assert p.returncode == 0, p.stdout + p.stderr
+        assert cfg.cli("ci", "save", str(tmp_path / "art" / name))["map"]["tests"] == 4
+    assert repo.git("status", "--porcelain") == ""  # neither left anything in the checkout
+
+    job = configurations(clone(repo, tmp_path / "job").path)
+    for name, cfg in job.items():
+        assert cfg.cli("ci", "restore", str(tmp_path / "art" / name))["map"]["installed"] is True
+    job["plain"].edit("pkg/store.py", "return 2 - 1", "return 3 - 2")
+    selected = {name: (out["mode"], out["tests"])
+                for name, cfg in job.items() for out in [cfg.cli("affected")]}
+    assert selected == {"plain": ("select", []), "service": ("select", [store])}
+    ran = job["service"].cli("run")
+    assert (ran["summary"]["status"], ran["summary"]["ran"]) == ("passed", 1)
+    job["plain"].edit("pkg/store.py", "return 1\n\ndef service", "return 0 + 1\n\ndef service")
+    assert job["plain"].cli("affected")["tests"] == [store]

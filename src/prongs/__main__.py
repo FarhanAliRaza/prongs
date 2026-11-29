@@ -74,15 +74,140 @@ def roll_up(repo: Path) -> dict:
     return mapdb.rollup(journal.map_path(repo), journal.journal_dir(repo))
 
 
-def cmd_affected(args) -> dict:
+def import_check(repo: Path, modules: list[str]) -> dict:
+    """Collect every test module once, running nothing: a binding the
+    selector judged unobserved (a new function, constant or import) still
+    executes when its module is imported, and a selection that imports
+    nothing would never find out that it raises."""
+    from prongs import state
+
+    t0 = time.monotonic()
+    out = state.collect(repo, modules)
+    out.pop("snapshot")
+    return out | {"wall_s": round(time.monotonic() - t0, 3)}
+
+
+def import_state_selection(repo: Path, aff: dict) -> tuple[set[str], dict] | None:
+    """What the import-state rule (state.py) would select for a run that
+    executes everything only because import-time code changed: the tests the
+    remaining rules select, plus those that can reach what import now
+    produces differently. None when the rule has nothing to go on."""
+    from prongs import mapdb, state
+
+    if config.import_state(repo) != "shadow" or not aff.get("run_all_reasons") or not all(
+            r.startswith(state.REASONS) for r in aff["run_all_reasons"]):
+        return None
+    import sqlite3
+
+    con = sqlite3.connect(journal.map_path(repo))
+    try:
+        base = None  # the newest recorded run that stored what import produced
+        for run in reversed(mapdb.runs(con, lineage="own")):
+            base = state.load(repo, run["journal_key"])
+            if base is not None:
+                break
+        if base is None:
+            return None
+        modules = sorted({t.split("::", 1)[0] for t in aff["tests"]})
+        now = state.collect(repo, modules)["snapshot"]
+        if now is None:
+            return None
+        change = state.diff(base, now)
+        tests = state.reach(con, repo, change) & set(aff["tests"])
+    finally:
+        con.close()
+    info = state.summary(change)
+    return set(aff["shadow"]) | tests, info
+
+
+def shadow_baseline(repo: Path, aff: dict) -> dict[str, str] | None:
+    """The map's statuses, read before a run of everything executes: what
+    its results are compared with to audit the rules that would have skipped
+    tests (see shadow_report)."""
+    if aff.get("mode") != "run_all" or aff.get("shadow") is None:
+        return None
+    import sqlite3
+
+    from prongs.audit import map_statuses
+
+    con = sqlite3.connect(journal.map_path(repo))
+    try:
+        return map_statuses(con)
+    finally:
+        con.close()
+
+
+def shadow_report(repo: Path, aff: dict, baseline: dict[str, str], results: list[dict],
+                  rules: dict[str, set[str]]) -> dict:
+    """A run of everything, read as an audit of rules that would have
+    skipped tests: `selection` (the rules below the run-all one that fired)
+    and, when it applies, `import_state`. For each: what it would have
+    selected, and the skipped tests whose outcome differs from the map's. A
+    difference is a miss of the rule, or a flake, or fallout from a selected
+    failure: a log to review, not a verdict. One line per run is appended to
+    <state dir>/shadow.jsonl; `prongs shadow` summarizes them."""
+    changed = sorted(
+        r["id"] for r in results
+        if r["status"] in ("passed", "failed") and baseline.get(r["id"]) in ("passed", "failed")
+        and baseline[r["id"]] != r["status"]
+    )
+    report: dict = {"reasons": aff["run_all_reasons"], "status_changes": len(changed), "rules": {}}
+    for name, selected in rules.items():
+        missed = [t for t in changed if t not in selected]
+        report["rules"][name] = {
+            "would_select": len(selected),
+            "would_skip": aff["n_total"] - len(selected),
+            "missed": missed[:50],
+            "n_missed": len(missed),
+        }
+    line = report | {"at": round(time.time(), 1), "head": provenance.git_head(repo)}
+    try:
+        with open(journal.state_dir(repo) / "shadow.jsonl", "a") as f:
+            f.write(json.dumps(line) + "\n")
+    except OSError:
+        pass
+    return report
+
+
+def cmd_shadow(args) -> dict:
+    """Every recorded run of everything, as audits of the rules a run-all
+    rule overrode: how often each reason fired, what selecting would have
+    saved, and which outcomes it would have missed."""
+    path = journal.state_dir(Path.cwd()) / "shadow.jsonl"
+    runs = []
+    if path.exists():
+        for ln in path.read_text().splitlines():
+            try:
+                runs.append(json.loads(ln))
+            except ValueError:
+                continue
+    by_rule: dict[str, dict] = {}
+    for r in runs:
+        for rule, got in r.get("rules", {}).items():
+            for reason in r["reasons"]:
+                kind = reason.split(":")[0]
+                b = by_rule.setdefault(rule, {}).setdefault(kind, {
+                    "runs": 0, "would_skip": 0, "status_changes": 0, "n_missed": 0, "missed": []})
+                b["runs"] += 1
+                b["would_skip"] += got["would_skip"]
+                b["status_changes"] += r["status_changes"]
+                b["n_missed"] += got["n_missed"]
+                b["missed"] = sorted(set(b["missed"]) | set(got["missed"]))[:50]
+    return {"runs": len(runs),
+            "clean": sum(all(g["n_missed"] == 0 for g in r.get("rules", {}).values()) for r in runs),
+            "by_rule": by_rule}
+
+
+def cmd_affected(args, force_all: str | None = None) -> dict:
     repo = Path.cwd()
     db, jdir = journal.map_path(repo), journal.journal_dir(repo)
     rolled = roll_up(repo) if getattr(args, "rollup", True) else None
     if not db.exists():
-        return no_map_selection(len(journal.pending_all(jdir)))
+        return no_map_selection(len(journal.pending_all(jdir)), config.suite(repo))
     cfg = settings(repo, args)
     sel = select(db, repo, args.base, history_window=cfg["history_window"],
-                 max_map_age=cfg["max_map_age"], flaky_window=cfg["flaky_window"])
+                 max_map_age=cfg["max_map_age"], flaky_window=cfg["flaky_window"],
+                 force_all=force_all)
     if "error" in sel:
         return sel
     reasons = Counter(v.split(":")[0].split(" (")[0] for v in sel["selected"].values())
@@ -98,6 +223,10 @@ def cmd_affected(args) -> dict:
         "selected_files": sel.get("selected_files", {}),
         "vanished": sel.get("vanished", []),
         "broadened": sel.get("broadened", []),
+        "units": sel.get("units", {}),
+        "import_check": sel.get("import_check", []),
+        "shadow": sel.get("shadow"),
+        "import_state": sel.get("import_state"),
         # flaky tests still run; their history is the receipt, and a failure
         # of one is reported as flaky, not as a failure
         "flaky": {
@@ -106,6 +235,7 @@ def cmd_affected(args) -> dict:
         },
         "history": sel["history"],
         "targets": sel["targets"],
+        "deselect": sel.get("deselect", []),
         "evidence": sel["evidence"] | {"journal": {
             "rolled_up_now": rolled["rolled_up"] if rolled else 0,
             "pending": len(journal.pending_all(jdir)),
@@ -119,7 +249,7 @@ def settings(repo: Path, args) -> dict:
     return config.settings(repo, **{name: getattr(args, name, None) for name in config.DEFAULTS})
 
 
-def no_map_selection(pending: int) -> dict:
+def no_map_selection(pending: int, suite: list[str]) -> dict:
     """No evidence at all (a first CI run, an expired cache): the only safe
     selection is everything, as pytest itself would collect it. A run
     records coverage by default, so it builds the map it lacked."""
@@ -129,7 +259,7 @@ def no_map_selection(pending: int) -> dict:
     )
     return {
         "mode": "run_all",
-        "whole_suite": True,  # no node ids: pytest's own collection is the target
+        "whole_suite": True,  # no node ids: pytest's own collection (of `suite`) is the target
         "n_total": None,
         "n_selected": None,
         "n_skipped": 0,
@@ -142,7 +272,8 @@ def no_map_selection(pending: int) -> dict:
         "broadened": [],
         "flaky": {},
         "history": None,
-        "targets": [],
+        "targets": suite,
+        "deselect": [],
         "evidence": {"map": None, "journal": {"rolled_up_now": 0, "pending": pending}},
         "skip_receipt": {"skipped": 0, "rule": f"nothing skipped: {reason}"},
         "hint": "any recorded run builds the map: prongs run, or pytest --prongs-cov",
@@ -164,6 +295,10 @@ def skip_receipt(sel: dict) -> dict:
         } | ({"unknown": age["unknown"]} if "unknown" in age else {}),
         "unmapped_tests": ev["unmapped_tests"],
         "broadened": sel.get("broadened", []),
+        # what the unit analysis decided: bindings added or removed with
+        # nothing to observe them, and changed functions no test enters
+        "additive": sel.get("units", {}).get("additive", {}),
+        "unexecuted": sel.get("units", {}).get("unexecuted", []),
     }
     if sel["mode"] == "run_all":
         return {"skipped": 0, "rule": "nothing skipped: " + "; ".join(sel["reasons"])} | freshness
@@ -227,6 +362,11 @@ def run_via_subprocess(targets: list[str], extra_args: list[str]) -> dict:
     buf = io.StringIO()
     saved = sys.stdout, sys.stderr
     sys.stdout = sys.stderr = buf  # stdout is the JSON document; nothing else may print
+    # the tests run in this process, and what they leave in it (a variable
+    # set and never unset, another working directory) is not what the
+    # processes started after them must begin with: flaky retries, the
+    # failures alone, the whole suite
+    environ, cwd = dict(os.environ), os.getcwd()
     crash = None
     try:
         code = pytest.main(
@@ -243,6 +383,9 @@ def run_via_subprocess(targets: list[str], extra_args: list[str]) -> dict:
         crash, code = e, 3
     finally:
         sys.stdout, sys.stderr = saved
+        os.environ.clear()
+        os.environ.update(environ)
+        os.chdir(cwd)
     # exit 2-5 is an error result, exactly as from the daemon: a collection
     # failure that ran nothing must never read as "passed"
     resp = execution_response(code, time.monotonic() - t0, collector, buf.getvalue)
@@ -328,7 +471,13 @@ def conservation(aff: dict, results: list[dict]) -> dict:
     }
     ran = set(ids)
     vanished = set(aff.get("vanished", []))
-    not_executed = sorted(planned - ran - vanished)
+    # a parametrization the map knows and the function no longer has (an id
+    # built from a timestamp or a pid, a renamed parameter): the function
+    # ran, under the ids it has now
+    ran_functions = {i.split("[", 1)[0] for i in ran}
+    renamed = {t for t in planned - ran - vanished
+               if "[" in t and t.split("[", 1)[0] in ran_functions}
+    not_executed = sorted(planned - ran - vanished - renamed)
     books = block["collected"] == block["selected"] + block["run_all"] + block["skipped"]
     block["conserved"] = books and not not_executed and len(ran) == len(ids)
     if not books:
@@ -343,6 +492,8 @@ def conservation(aff: dict, results: list[dict]) -> dict:
         block["duplicate_results"] = len(ids) - len(ran)
     if vanished:
         block["vanished"] = len(vanished)
+    if renamed:
+        block["renamed"] = len(renamed)
     if ran - planned:
         block["unplanned"] = len(ran - planned)
     return block
@@ -411,45 +562,166 @@ def flaky_results(repo: Path, aff: dict, results: list[dict], tree: dict,
 
 def retry_flaky(repo: Path, flaky: dict[str, dict], retries: int, record: bool,
                 warm: bool) -> None:
-    """Re-run each failing flaky test alone, up to `retries` times, until it
-    passes. A pass makes its failure a flake; failing every time makes it a
-    failure, flaky or not — a known flake is no licence to fail. Retries are
-    recorded like any run (unless --no-record), so a pass lands in history
-    next to the failure on the same tree: the next run knows the flake.
-    Retries use the warm daemon when the run did, else a fresh pytest."""
+    """Re-run the failing flaky tests without the rest of the run, up to
+    `retries` times, until each passes. A pass makes its failure a flake;
+    failing every time makes it a failure, flaky or not — a known flake is
+    no licence to fail. Each round is one process holding the tests still
+    failing (one test alone, when one is): a run with many of them costs
+    `retries` start-ups, not one per test. Retries are recorded like any run
+    (unless --no-record), so a pass lands in history next to the failure on
+    the same tree: the next run knows the flake. Retries use the warm daemon
+    when the run did, else a fresh pytest."""
     from prongs.audit import observe
 
     jdir = journal.journal_dir(repo)
-    for entry in flaky.values():
-        if entry["status"] != "failed":
-            continue
+    pending = [entry for entry in flaky.values() if entry["status"] == "failed"]
+    for entry in pending:
         entry["retries"] = []
-        for _ in range(retries):
-            status = None
-            if warm:
-                key = journal.new_key()
-                extra = ["--tb=no"] + (["--prongs-cov", "--prongs-journal", str(jdir),
-                                        "--prongs-journal-key", key] if record else [])
-                resp = run_via_daemon([entry["test"]], extra)
-                if resp and not resp.get("stale") and "error" not in resp:
-                    status = next((r["status"] for r in resp.get("results", [])
-                                   if r["id"] == entry["test"]), "absent")
-            if status is None:
-                args = shlex.split(os.environ.get("PRONGS_RUN_ARGS", ""))
-                status = observe(repo, sys.executable, args, targets=[entry["test"]],
-                                 record=record)["statuses"].get(entry["test"], "absent")
-            entry["retries"].append(status)
-            if status == "passed":
-                break
-        entry["counted_as"] = "flaky" if "passed" in entry["retries"] else "failure"
+    for _ in range(retries):
+        if not pending:
+            break
+        tests = [entry["test"] for entry in pending]
+        statuses = None
+        if warm:
+            key = journal.new_key()
+            extra = ["--tb=no"] + (["--prongs-cov", "--prongs-journal", str(jdir),
+                                    "--prongs-journal-key", key] if record else [])
+            resp = run_via_daemon(tests, extra)
+            if resp and not resp.get("stale") and "error" not in resp:
+                statuses = {r["id"]: r["status"] for r in resp.get("results", [])}
+        if statuses is None:
+            args = shlex.split(os.environ.get("PRONGS_RUN_ARGS", ""))
+            statuses = observe(repo, sys.executable, args, targets=tests, record=record)["statuses"]
+        for entry in pending:
+            entry["retries"].append(statuses.get(entry["test"], "absent"))
+        pending = [entry for entry in pending if entry["retries"][-1] != "passed"]
+    for entry in flaky.values():
+        if entry["status"] == "failed":
+            entry["counted_as"] = "flaky" if "passed" in entry["retries"] else "failure"
+
+
+def rerun_failures(repo: Path, failures: list[dict], record: bool) -> list[dict]:
+    """The failures of a selected run that pass in a fresh process holding
+    only the failures: order-dependent ones. A selected run is the suite
+    with tests left out, so a test can meet state a test before it left
+    behind and that, in the suite, a test in between tidies up. What the
+    change broke fails here as it did there.
+
+    With `record`, a re-run in which something passed is kept as a run of
+    its own: the pass lands in history next to the failure, on one tree (the
+    test is flaky from then on), and the map gets what the test touches when
+    it passes. It stores no import-state snapshot: the run it follows has
+    this tree's."""
+    from prongs.audit import observe
+
+    obs = observe(repo, sys.executable, shlex.split(os.environ.get("PRONGS_RUN_ARGS", "")),
+                  targets=sorted(r["id"] for r in failures), record=record,
+                  env={"PRONGS_IMPORT_STATE": "0"})
+    passed = [r for r in failures if obs["statuses"].get(r["id"]) == "passed"]
+    if not passed and obs["journal"]:
+        path = journal.find(journal.journal_dir(repo), obs["journal"])
+        if path:
+            path.unlink()  # the same failures again: nothing the first run did not say
+    return [
+        {"test": r["id"], "error": exception_line(r), "alone": "passed",
+         "why": "failed after the other selected tests, passed in a fresh process without them"}
+        for r in passed
+    ]
+
+
+def find_polluters(repo: Path, order_dependent: list[dict], results: list[dict],
+                   deselect: list[str]) -> None:
+    """For each order-dependent test, what it fails after: its entry's
+    `fails_after`, a test id or the path of a test module whose collection
+    is enough (None when the search has no answer). One more pytest run:
+    the tests that ran before it, in the order they ran, with a forked copy
+    of the process trying the order-dependent tests after each module is
+    collected and after each test (probe.py). Nothing where a process
+    cannot be forked."""
+    import shutil
+    import tempfile
+
+    from prongs import probe
+    from prongs.audit import pytest_cmd
+
+    if not probe.available():
+        return
+    ran = [r["id"] for r in results]
+    raised = {r["id"]: r.get("crash_at") for r in results}
+    victims = {entry["test"]: raised[entry["test"]] for entry in order_dependent}
+    upto = max(ran.index(v) for v in victims) + 1
+    # a parametrized id can differ from run to run: pytest is handed the function
+    targets = list(dict.fromkeys(t.split("[", 1)[0] for t in ran[:upto]))
+    out = tempfile.mkdtemp(prefix="prongs-probe-")
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("PRONGS_COV", "PRONGS_JOURNAL", "PRONGS_JOURNAL_KEY")}  # not a recorded run
+    args = shlex.split(os.environ.get("PRONGS_RUN_ARGS", ""))
+    env[probe.ENV] = json.dumps({"victims": victims, "args": args, "out": out})
+    try:
+        subprocess.run(
+            pytest_cmd(sys.executable, args + [f"--deselect={t}" for t in deselect], targets),
+            cwd=repo, env=env, capture_output=True, text=True)
+        found = probe.fails_after(Path(out), list(victims))
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
+    for entry in order_dependent:
+        entry["fails_after"] = found[entry["test"]]
+
+
+def order_line(entry: dict) -> str:
+    """An order-dependent test in one line: what it fails after, where it
+    passes, and how it fails."""
+    after = entry.get("fails_after")
+    if after and "::" not in after:
+        what, without = f"fails once {after} is collected, before any test runs", "passes without it"
+    elif after:
+        what, without = f"fails after {after}", "passes without it"
+    else:
+        what = "fails after other selected tests" + (
+            " (which one was not found)" if "fails_after" in entry else "")
+        without = "passes without them"
+    suite = {"passed": " and in the whole suite",
+             "failed": ", fails in the whole suite"}.get(entry.get("suite"), "")
+    return f"{entry['test']} {what}, {without}{suite}: {entry['error']}"
+
+
+def notices(out: dict) -> list[str]:
+    """The tests of this run that are themselves at fault, one line each for
+    whoever reads the log: order-dependent ones, and flaky ones that failed
+    and then passed. On GitHub Actions each is a warning on the test's file."""
+    found = [("Order-dependent test", "order-dependent", e["test"], order_line(e))
+             for e in out.get("order_dependent", [])]
+    found += [("Flaky test", "flaky", f["test"],
+               f"{f['test']} failed, then passed when run again: {f['why']}")
+              for f in out.get("flaky", []) if f.get("counted_as") == "flaky"]
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return [f"prongs: {kind}: {text}" for _, kind, _, text in found]
+
+    def data(text: str) -> str:
+        return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+    return [
+        "::warning file={},title={}::{}".format(
+            data(test.split("::", 1)[0]).replace(":", "%3A").replace(",", "%2C"), title, data(text))
+        for title, _, test, text in found
+    ]
 
 
 def cmd_run(args) -> dict:
     t0 = time.monotonic()
     repo = Path.cwd()
-    aff = cmd_affected(args)
+    aff = cmd_affected(args, force_all=getattr(args, "force_all", None))
     if "error" in aff:
         return aff
+    checked = None
+    if aff.get("import_check"):
+        checked = import_check(repo, aff["import_check"])
+        if not checked["ok"]:
+            # the tree does not even import: run everything, so the errors
+            # are reported as any collection error is
+            args.rollup = False
+            aff = cmd_affected(args, force_all="import check failed: collecting the suite "
+                                               f"exited {checked['exit']}")
     out = {
         "selection": {
             k: aff[k]
@@ -459,6 +731,17 @@ def cmd_run(args) -> dict:
         "evidence": aff["evidence"],
         "skip_receipt": aff["skip_receipt"],
     }
+    if checked is not None:
+        out["import_check"] = checked
+    if aff.get("import_state"):
+        out["import_state"] = aff["import_state"]
+    baseline = shadow_baseline(repo, aff)
+    shadow_rules: dict[str, set[str]] = {}
+    if baseline is not None:
+        shadow_rules["selection"] = set(aff["shadow"])
+        by_state = import_state_selection(repo, aff)
+        if by_state is not None:
+            shadow_rules["import_state"], out["import_state"] = by_state
     if not aff["targets"] and not aff.get("whole_suite"):
         out["results"] = []
         out["conservation"] = conservation(aff, [])
@@ -473,7 +756,7 @@ def cmd_run(args) -> dict:
     mode = ("coverage" if args.cov else "results") if args.record else None
     key = journal.new_key() if mode else None
     jdir = journal.journal_dir(repo)
-    extra = [TRACEBACKS] + (
+    extra = [TRACEBACKS] + [f"--deselect={t}" for t in aff.get("deselect", [])] + (
         ["--prongs-cov", "--prongs-journal", str(jdir), "--prongs-journal-key", key]
         if mode == "coverage" else []
     )
@@ -499,14 +782,62 @@ def cmd_run(args) -> dict:
     t_retry = time.monotonic()
     retry_flaky(repo, flaky, cfg["flaky_retries"], record=mode is not None,
                 warm=out["executor"] == "daemon")
-    retry_s = time.monotonic() - t_retry
     failures = [r for r in results if r["status"] == "failed"
                 and flaky.get(r["id"], {}).get("counted_as") != "flaky"]
+    order_dependent: list[dict] = []
+    # a flaky test has its retries, and its own verdict
+    suspects = [r for r in failures if r["id"] not in flaky]
+    if suspects and aff["mode"] == "select" and cfg["isolate_failures"]:
+        # kept as a run only when its pass is the last word: before a run
+        # of the whole suite, a recorded pass would make the test flaky and
+        # the suite's failure of it a flake
+        order_dependent = rerun_failures(
+            repo, suspects, record=mode == "coverage" and cfg["isolate_failures"] == 1)
+        excused = {e["test"] for e in order_dependent}
+        failures = [r for r in failures if r["id"] not in excused]
+        if order_dependent and cfg["find_polluters"]:
+            find_polluters(repo, order_dependent, results, aff.get("deselect", []))
+    retry_s = time.monotonic() - t_retry
     out["failures"] = group_failures(failures)  # passes are summarized, not listed
     if flaky:
         out["flaky"] = list(flaky.values())
+    if order_dependent and cfg["isolate_failures"] >= 2:
+        # passing alone proves nothing about the suite: a change can make one
+        # test break another. The whole suite is what the selected run stands
+        # in for, so it settles them, and its verdict is this run's
+        # (in a process of its own: this one holds the selected run's
+        # modules, and whatever its tests left in them)
+        reason = (f"{len(order_dependent)} failure(s) of the selected run passed without "
+                  "the other selected tests: the whole suite settles them")
+        selected_s = round(time.monotonic() - t0, 3)
+        p = subprocess.run([sys.executable, "-m", "prongs", *sys.argv[1:], "--force-all", reason],
+                           capture_output=True, text=True, cwd=repo)
+        try:
+            full = json.loads(p.stdout)
+        except ValueError:
+            full = {"error": "the whole-suite run produced no result",
+                    "output": (p.stdout + p.stderr)[-2000:],
+                    "summary": {"status": "error"}}
+        still = {f["representative"] for f in full.get("failures", [])} | {
+            t for f in full.get("failures", []) for t in f["also_failed"]}
+        full["order_dependent"] = [
+            e | {"suite": "failed" if e["test"] in still else "passed",
+                 "why": "failed after the other selected tests, passed in a fresh process "
+                        "without them; settled by the whole suite"}
+            for e in order_dependent]
+        full["selected_run"] = {"n_selected": aff["n_selected"], "ran": len(results),
+                                "wall_s": selected_s}
+        if "summary" in full:
+            full["summary"]["order_dependent"] = len(order_dependent)
+            full["summary"]["total_wall_s"] = round(
+                full["summary"].get("total_wall_s", 0) + full["selected_run"]["wall_s"], 3)
+        return full
+    if order_dependent:
+        out["order_dependent"] = order_dependent
     ran = len(results)
     out["conservation"] = conservation(aff, results)
+    if baseline is not None:
+        out["shadow"] = shadow_report(repo, aff, baseline, results, shadow_rules)
     error = resp.get("error")
     if resp.get("collect_errors"):
         error = error or f"{len(resp['collect_errors'])} collection error(s)"
@@ -522,10 +853,12 @@ def cmd_run(args) -> dict:
     # and "0 failed" must not read as "verified".
     ran_ids = {r["id"] for r in results}
 
+    ran_functions = {i.split("[", 1)[0] for i in ran_ids}
+    ran_files = {i.split("::", 1)[0] for i in ran_ids}
+
     def produced_results(target: str) -> bool:
-        if "::" in target:
-            return target in ran_ids
-        return any(i.startswith(target + "::") for i in ran_ids)  # whole-file target
+        # a function target: any of its parametrizations; a whole-file target: any test
+        return target in ran_functions if "::" in target else target in ran_files
 
     unrun = [t for t in aff["targets"] if not produced_results(t)]
     if error:
@@ -546,6 +879,7 @@ def cmd_run(args) -> dict:
             "passed_on_retry": sum(f.get("counted_as") == "flaky" for f in flaky.values()),
             "retries": cfg["flaky_retries"],
         },
+        "order_dependent": len(order_dependent),
         "ran": ran,
         "unrun_targets": unrun,
         "complete": not unrun and not error,
@@ -609,6 +943,25 @@ RUN_EXIT = {"passed": EXIT_OK, "nothing_to_run": EXIT_OK, "failed": EXIT_FAILED,
             "error": EXIT_ERROR, "inconsistent": EXIT_INCONSISTENT}
 
 
+def headline(out: dict) -> str:
+    """A run in one line, for whoever reads the log (stdout is the JSON
+    document, for programs): how it ended, what ran of how much, and why
+    everything ran when it did."""
+    summary, sel = out.get("summary"), out.get("selection")
+    if not summary or not sel:
+        return f"prongs: {out.get('error', 'no result')}"
+    ran = summary.get("ran", 0)
+    if sel["mode"] == "run_all":
+        line = f"prongs: {summary['status']}: ran {ran} tests (everything: {'; '.join(sel['run_all_reasons'])})"
+    else:
+        # of what this run saw: the map's count misses a test the change adds
+        line = (f"prongs: {summary['status']}: ran {ran} of {ran + sel['n_skipped']} tests "
+                f"({sel['n_skipped']} not affected by the change)")
+    if summary.get("failed"):
+        line += f", {summary['failed']} failed"
+    return line + f" in {summary.get('total_wall_s', summary.get('wall_s', 0)):.0f}s"
+
+
 def exit_code(cmd: str, out: dict) -> int:
     """The process exit code for a command's JSON result: what a CI step
     gates on."""
@@ -650,6 +1003,17 @@ def main():
                            help="re-run a failing flaky test alone up to N times; a pass makes "
                                 "it a flake, else it is a failure (default: [tool.prongs] "
                                 "flaky_retries, else 2; 0: a flaky failure is a failure)")
+            p.add_argument("--force-all", default=None, help=argparse.SUPPRESS)
+            p.add_argument("--isolate-failures", type=int, default=None, metavar="0|1|2",
+                           help="re-run the failures of a selected run in a fresh process "
+                                "without the other selected tests; one that passes there is "
+                                "order-dependent, not a failure (default: [tool.prongs] "
+                                "isolate_failures, else 2: the whole suite then settles "
+                                "it; 1: it is reported and not a failure; 0: it is a failure)")
+            p.add_argument("--find-polluters", type=int, default=None, metavar="0|1",
+                           help="find the test an order-dependent test fails after: one "
+                                "more run of the tests before it, trying it in a forked copy "
+                                "after each (default: [tool.prongs] find_polluters, else 1)")
         if name == "audit":
             p.add_argument("--pytest-args", default=None,
                            help="extra pytest arguments for the full run "
@@ -665,6 +1029,7 @@ def main():
                                 "was observed on, checked out in place (clean working tree "
                                 "only), to tell environment drift from a miss (default: off)")
     sub.add_parser("rollup")
+    sub.add_parser("shadow")
     ci = sub.add_parser("ci", help="carry the map and journal files between CI jobs")
     ci_sub = ci.add_subparsers(dest="ci_cmd", required=True)
     p = ci_sub.add_parser("save", help="write an artifact directory")
@@ -708,11 +1073,12 @@ def main():
         print(json.dumps(out, indent=2))
     else:
         commands = {"affected": cmd_affected, "run": cmd_run, "audit": cmd_audit,
-                    "rollup": cmd_rollup, "ci": cmd_ci}
+                    "rollup": cmd_rollup, "ci": cmd_ci, "shadow": cmd_shadow}
         out = commands[args.cmd](args)
         print(json.dumps(out, indent=2))
         code = exit_code(args.cmd, out)
         if args.cmd == "run":
+            print(*notices(out), headline(out), sep="\n", file=sys.stderr)
             # the run's files are closed and its JSON is out; tearing down the
             # in-process pytest session's objects is all that is left, and on
             # DRF (1,626 tests) that took 0.5s of a 9s run

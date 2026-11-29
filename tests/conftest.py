@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from prongs import journal, mapdb
+from prongs import evidence, journal, mapdb
 from prongs.select import select
 
 MOD = "def a():\n    return 1\n\ndef b():\n    return 2\n\ndef c():\n    return a() + b()\n"
@@ -26,10 +26,34 @@ TESTS = (
 T_A, T_B, T_C = "tests/test_m.py::test_a", "tests/test_m.py::test_b", "tests/test_m.py::TestC::test_c"
 
 
+RECORDER_CHANNEL = {evidence.CHILD_DIR, evidence.CHILD_ROOT, evidence.CHILD_TEST}
+
+
+def outer_setting(var: str) -> bool:
+    """A variable that configures prongs or pytest for the session running
+    these tests (a CI job's PRONGS_IMPORT_STATE, say), or says where that
+    session runs (GITHUB_ACTIONS turns prongs's notices into annotations),
+    not for the throwaway projects they build. Not the recorder's own channel
+    to the processes a test starts: recording this suite follows prongs into
+    those."""
+    return var in ("PYTEST_ADDOPTS", "GITHUB_ACTIONS") or (
+        var.startswith("PRONGS_") and var not in RECORDER_CHANNEL)
+
+
+@pytest.fixture(autouse=True)
+def no_outer_settings(monkeypatch):
+    """The same for what a test calls in this process (select, rollup)."""
+    for var in [v for v in os.environ if outer_setting(v)]:
+        monkeypatch.delenv(var)
+
+
 class Repo:
     def __init__(self, path: Path, env: dict | None = None):
         self.path = path
-        self.env = env or {}  # extra environment for the recorder and the CLI
+        # extra environment for the recorder and the CLI. Without the kernel's
+        # watcher unless a test asks (tests/test_watch.py): these tests describe
+        # prongs wherever it runs, and the watcher is Linux's alone
+        self.env = {"PRONGS_WATCH": "0", **(env or {})}
 
     # --- files & git ---------------------------------------------------------
     def write(self, rel: str, text: str) -> None:
@@ -60,12 +84,9 @@ class Repo:
 
     # --- prongs -------------------------------------------------------------
     def _run(self, *argv: str) -> subprocess.CompletedProcess:
-        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-        for var in ("PYTEST_ADDOPTS", "PRONGS_COV", "PRONGS_DIR", "PRONGS_JOURNAL",
-                    "PRONGS_JOURNAL_KEY"):
-            if var not in self.env:
-                env.pop(var, None)
-        env.update(self.env)
+        # nothing of the outer session's configuration reaches the inner one
+        env = {k: v for k, v in os.environ.items() if not outer_setting(k)}
+        env.update(self.env, PYTHONDONTWRITEBYTECODE="1")
         return subprocess.run(
             [sys.executable, "-m", *argv], cwd=self.path, capture_output=True, text=True, env=env
         )

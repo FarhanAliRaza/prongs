@@ -13,8 +13,12 @@ selection is computed per observed tree:
      line diff of the content the run saw (stored in the journal) against the
      content now — so a file that is still what the run saw is not a change,
      and a file that differs is diffed at function level, not wholesale
-  3. map changed lines to (file, qualname) functions via AST spans, look them
-     up in the inverted map, restricted to the tests that tree observed
+  3. compare each modified file with what the tree held, unit by unit
+     (units.py: function bodies and module/class statements, by AST
+     fingerprint), so formatting is no change and a binding nothing observes
+     selects nothing; look the changed (file, qualname) functions up in the
+     inverted map, restricted to the tests that tree observed. A version
+     that does not parse falls back to changed lines and AST spans
   4. history on top (the second signal): a test whose outcome flipped in the
      last N rollups is selected ("recent status change"), and a test that
      both passed and failed on one tree is reported as flaky
@@ -49,14 +53,33 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
 
-from prongs import config, journal, mapdb, provenance
+from prongs import config, evidence, journal, mapdb, provenance, state, units
 
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 # files that cannot affect test outcomes: skip entirely
 INERT_SUFFIXES = (".md", ".rst", ".txt", ".lock")
 INERT_PREFIXES = ("docs/", ".github/", ".gitignore")
-INERT_NAMES = {"LICENSE", "LICENSE.md", "CHANGELOG.md", "README.md", "CODE_OF_CONDUCT.md"}
+# py.typed is PEP 561's marker for type checkers: nothing reads it at run time
+INERT_NAMES = {"LICENSE", "LICENSE.md", "CHANGELOG.md", "README.md", "CODE_OF_CONDUCT.md",
+               "py.typed"}
+
+
+# read when the environment is built or pytest starts, before any test: no
+# evidence from a test session can say who depends on them
+ENVIRONMENT_SUFFIXES = (".toml", ".cfg", ".ini")
+
+
+def is_environment(path: str) -> bool:
+    return path.endswith(ENVIRONMENT_SUFFIXES)
+
+
+def configured_inert(path: str, patterns: tuple[str, ...]) -> bool:
+    """Matched by a [tool.prongs] inert pattern. Those are for non-Python
+    files: a pattern like "pkg/*" must never hide a changed module."""
+    name = Path(path).name
+    return not path.endswith(".py") and any(
+        fnmatchcase(path, p) or fnmatchcase(name, p) for p in patterns)
 
 
 def is_inert(path: str, patterns: tuple[str, ...] = ()) -> bool:
@@ -65,16 +88,29 @@ def is_inert(path: str, patterns: tuple[str, ...] = ()) -> bool:
         path.endswith(INERT_SUFFIXES)
         or path.startswith(INERT_PREFIXES)
         or name in INERT_NAMES
-        # configured patterns are for non-Python files: a pattern like "pkg/*"
-        # must never hide a changed module from selection
-        or (not path.endswith(".py")
-            and any(fnmatchcase(path, p) or fnmatchcase(name, p) for p in patterns))
+        or configured_inert(path, patterns)
     )
 
 
 def is_test_file(path: str) -> bool:
     name = Path(path).name
     return name.startswith("test_") or name.endswith("_test.py")
+
+
+def concerns_suite(path: str, suite: tuple[str, ...]) -> bool:
+    """Whether a changed Python file can be this suite's business, given the
+    paths that are the suite ([tool.prongs] suite). Production code always
+    can. A test file can when it is under one of them; a conftest also when
+    its directory is above one, since it then applies to it."""
+    name = Path(path).name
+    conftest = "conftest" in name
+    if not (conftest or is_test_file(path)):
+        return True
+    roots = [s.rstrip("/") for s in suite]
+    if any(path == r or path.startswith(r + "/") for r in roots):
+        return True
+    above = path.rsplit("/", 1)[0] + "/" if "/" in path else ""
+    return conftest and any((r + "/").startswith(above) for r in roots)
 
 
 def git(repo: Path, *args: str) -> str:
@@ -250,6 +286,15 @@ class Analysis:
     unseen: dict[str, list[str]] = field(default_factory=dict)  # file -> changed funcs the map never saw
     unchanged: list[str] = field(default_factory=list)
     forced: list[str] = field(default_factory=list)
+    exact: bool = False  # diffed from the tree the evidence saw, not from an explicit base
+    existed: set[tuple[str, str]] = field(default_factory=set)  # changed funcs the old tree had
+    unexecuted: list[str] = field(default_factory=list)  # of those: ones no recorded test enters
+    module_level: dict[str, list[str]] = field(default_factory=dict)  # file -> what changed
+    unread: list[str] = field(default_factory=list)  # changed files no process opened
+    outside: list[str] = field(default_factory=list)  # changed tests of another suite
+    code_changed: bool = False   # production Python changed: unrecorded processes may run it
+    files_changed: bool = False  # a non-Python file changed: any started program may read it
+    additive: dict[str, list[str]] = field(default_factory=dict)  # file -> unobserved bindings
 
 
 def _brief(run: dict | None) -> dict | None:
@@ -399,6 +444,145 @@ class _Now:
             return None
 
 
+class RepoProject:
+    """What `units` asks about the rest of the repository: which project
+    modules an import loads, and who uses a module's names. Answered from
+    the tracked Python files as they are now (or at `head`), parsed only
+    when a `git grep` says a file can matter."""
+
+    def __init__(self, repo: Path, now: _Now, coll_files: set[str]):
+        self.repo, self.now, self.coll_files = repo, now, coll_files
+        self._files: list[str] | None = None
+        self._trees: dict[str, ast.Module | None] = {}
+        self._hits: dict[tuple[str, ...], list[str]] = {}
+        self._star: list[tuple[str, ast.ImportFrom]] | None = None
+
+    def files(self) -> list[str]:
+        if self._files is None:
+            if self.now.head is None:
+                out = git(self.repo, "ls-files", "--cached", "--others", "--exclude-standard")
+            else:
+                out = git(self.repo, "ls-tree", "-r", "--name-only", self.now.head)
+            self._files = [f for f in out.splitlines() if f.endswith(".py")]
+        return self._files
+
+    def grep(self, *pattern: str) -> list[str]:
+        """Python files containing a pattern (`git grep` arguments)."""
+        rev = [self.now.head] if self.now.head else ["--untracked"]
+        p = subprocess.run(
+            ["git", "grep", "-l", *pattern, *rev, "--", "*.py"],
+            cwd=self.repo, capture_output=True, text=True,
+        )
+        return [ln.split(":", 1)[1] if self.now.head else ln for ln in p.stdout.splitlines()]
+
+    def tree(self, path: str) -> ast.Module | None:
+        if path not in self._trees:
+            src = self.now.text(path)
+            try:
+                self._trees[path] = ast.parse(src) if src is not None else None
+            except (SyntaxError, ValueError, RecursionError):
+                self._trees[path] = None
+        return self._trees[path]
+
+    def imports(self, path: str) -> list[ast.stmt]:
+        tree = self.tree(path)
+        return [] if tree is None else [
+            n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
+
+    def loads(self, path: str, node: ast.stmt, alias: ast.alias | None) -> list[str]:
+        """The project files one import (or one name of it) loads."""
+        cands = tuple(units.import_candidates(path, node, alias))
+        if cands not in self._hits:
+            self._hits[cands] = [
+                f for f in self.files() if any(units.matches(c, f) for c in cands)]
+        return self._hits[cands]
+
+    def module_state(self, path: str, node: ast.stmt, alias: ast.alias) -> str:
+        hits = self.loads(path, node, alias)
+        if not hits:
+            return "external"
+        return "loaded" if all(h in self.coll_files for h in hits) else "unloaded"
+
+    def provides(self, path: str, node: ast.stmt, alias: ast.alias) -> bool:
+        if not isinstance(node, ast.ImportFrom):
+            return True
+        modules = [f for f in self.files()
+                   if any(units.matches(c, f) for c in units.from_candidates(path, node))]
+        if not modules:
+            return True  # not a project module
+        if any(f not in modules and self._stem(f) == alias.name
+               for f in self.loads(path, node, alias)):
+            return True  # the name is a submodule
+        for f in modules:
+            src = self.now.text(f)
+            try:
+                mod = units.Module(src) if src is not None else None
+            except (SyntaxError, ValueError, RecursionError):
+                mod = None
+            if mod is None or mod.binds(alias.name) or mod.star_import or mod.binds("__getattr__"):
+                return True
+        return False
+
+    @staticmethod
+    def _stem(path: str) -> str:
+        p = Path(path)
+        return p.parent.name if p.name == "__init__.py" else p.stem
+
+    def still_imported(self, path: str, node: ast.stmt, alias: ast.alias) -> bool:
+        for target in self.loads(path, node, alias):
+            others = (
+                f for f in self.grep("-w", "-F", "-e", self._stem(target))
+                if f != path and f in self.coll_files
+            )
+            if not any(target in self.loads(f, imp, None)
+                       for f in others for imp in self.imports(f)):
+                return False
+        return True
+
+    def star_imported(self, path: str, name: str, _seen: frozenset = frozenset()) -> bool:
+        if self._star is None:
+            self._star = [
+                (f, imp) for f in self.grep("-E", "-e", r"import +\*") for imp in self.imports(f)
+                if isinstance(imp, ast.ImportFrom) and any(a.name == "*" for a in imp.names)
+            ]
+        for f, imp in self._star:
+            if f in _seen or not any(
+                    units.matches(c, path) for c in units.from_candidates(f, imp)):
+                continue
+            # the name lands in f's namespace too: observed if f uses it, or
+            # hands it on (to a file that imports it from f, or star-imports f)
+            src = self.now.text(f)
+            try:
+                mod = units.Module(src) if src is not None else None
+            except (SyntaxError, ValueError, RecursionError):
+                mod = None
+            if (mod is None or mod.binds(name) or name in mod.loads or name in mod.strings
+                    or self.used_elsewhere(f, name)
+                    or self.star_imported(f, name, _seen | {path})):
+                return True
+        return False
+
+    def used_elsewhere(self, path: str, name: str) -> bool:
+        stem = self._stem(path)
+        for f in self.grep("-w", "-F", "-e", name):
+            tree = self.tree(f)
+            if f == path:
+                continue
+            if tree is None:
+                return True  # cannot tell
+            for n in ast.walk(tree):
+                if isinstance(n, ast.ImportFrom) and any(a.name == name for a in n.names):
+                    if any(units.matches(c, path) for c in units.from_candidates(f, n)):
+                        return True
+                elif isinstance(n, ast.Attribute) and n.attr == name:
+                    owner = n.value
+                    last = (owner.attr if isinstance(owner, ast.Attribute)
+                            else owner.id if isinstance(owner, ast.Name) else None)
+                    if last == stem:
+                        return True
+        return False
+
+
 def tree_changes(
     repo: Path, tree: Tree, now: _Now, con, git_cache: dict, untracked: dict[str, str | None],
     an: Analysis,
@@ -464,9 +648,14 @@ def tree_changes(
 
 
 def analyze(repo: Path, con, now: _Now, changes: dict[str, dict], all_tests: dict, an: Analysis,
-            inert: tuple[str, ...] = ()) -> Analysis:
+            inert: tuple[str, ...] = (), project: RepoProject | None = None,
+            seen_funcs: set | None = None, ignore_docstrings: bool = False,
+            watched: bool = False, suite: tuple[str, ...] = (),
+            seen_files: frozenset | set = frozenset()) -> Analysis:
     """Turn a change set into changed functions, wholesale files, run-all
-    reasons and test-file selections."""
+    reasons and test-file selections. With a `project`, a modified file is
+    compared unit by unit (see units.py); without one, or when a version
+    does not parse, line by line."""
 
     def old_source(source: str, path: str) -> str | None:
         if source.startswith("blob:"):
@@ -508,12 +697,45 @@ def analyze(repo: Path, con, now: _Now, changes: dict[str, dict], all_tests: dic
         if notes:
             an.selected_files[path] = "; ".join(notes)
 
+    seen = seen_funcs or ()
+    code_before = set(an.changed_funcs)
     for path, ch in changes.items():
         name = Path(path).name
-        if is_inert(path, inert):
-            continue
+        if ch["status"] in ("A", "D"):
+            # whoever listed the directory saw a name appear or disappear
+            d = path.rsplit("/", 1)[0] if "/" in path else "."
+            an.changed_funcs.add((d, evidence.DIR))
+            an.existed.add((d, evidence.DIR))
         if not path.endswith(".py"):
-            an.run_all_reasons.append(f"non-Python file changed: {path}")
+            # a file the user declared inert is; otherwise evidence decides.
+            # A test was seen reading it: those tests run (and everything, if
+            # collection read it, by the import-time rule). Nothing was seen
+            # reading it: the built-in inert list applies. Any other file
+            # runs everything, as a file nothing can vouch for always did,
+            # unless the kernel watched every open while the evidence was
+            # recorded (watch.py): then no process opened it during a test,
+            # and what is left is the tests whose evidence cannot be trusted
+            # (the process markers) and files read before any test starts
+            # (configuration: is_environment).
+            if configured_inert(path, inert):
+                continue
+            if (path, evidence.FILE) in seen:
+                an.changed_funcs.add((path, evidence.FILE))
+                an.existed.add((path, evidence.FILE))
+                an.files_changed = True
+            elif is_inert(path):
+                pass
+            elif watched and not is_environment(path):
+                an.files_changed = True
+                an.unread.append(path)
+            else:
+                an.run_all_reasons.append(f"non-Python file changed: {path}")
+            continue
+        if suite and path not in seen_files and not concerns_suite(path, suite):
+            # a test file or a conftest of another suite (the repository's
+            # integration tests, in a job that runs its unit tests): no test
+            # of this one ran any of it, and its own job runs it
+            an.outside.append(path)
             continue
         if name == "conftest.py" or "conftest" in name:
             an.run_all_reasons.append(f"conftest changed: {path}")
@@ -528,6 +750,8 @@ def analyze(repo: Path, con, now: _Now, changes: dict[str, dict], all_tests: dic
                 select_test_file(path, f"test file {ch['wholesale']}: {path}")
             else:
                 an.wholesale.add(path)
+                an.code_changed = True
+                an.changed_funcs.add((path, evidence.NAMES))
             continue
         if ch["status"] == "A":
             # brand-new file: nothing maps to it; select tests defined in it
@@ -535,23 +759,78 @@ def analyze(repo: Path, con, now: _Now, changes: dict[str, dict], all_tests: dic
                 select_test_file(path, f"new test file {path}")
             else:
                 an.wholesale.add(path)
+                an.code_changed = True
             continue
         if ch["status"] == "D":
             an.wholesale.add(path)
+            an.code_changed = True
+            an.changed_funcs.add((path, evidence.NAMES))
             continue
 
-        # modified file: map changed lines -> functions, in NEW and each OLD version
+        new_src = now.text(path)
+        olds = [old_source(source, path) for source in ch["old"]]
+        deltas = [
+            units.delta(old, new_src, path, project, ignore_docstrings)
+            for old in olds if project is not None and old is not None and new_src is not None
+        ]
+        if deltas and len(deltas) == len(olds) and all(d is not None for d in deltas):
+            # modified file, by units: what the change means, not where it is
+            changed = {q for d in deltas for q in d.changed}
+            added = {q for d in deltas for q in d.added}
+            headers = {q for d in deltas for q in d.headers}
+            module_level = sorted({r for d in deltas for r in d.module_level})
+            additive = sorted({r for d in deltas for r in d.additive})
+            # whoever listed the names of a scope whose names changed saw it
+            # (pytest lists a test module's names to collect it: that is the
+            # test-file rules' business, below)
+            for scope in {q for d in deltas for q in d.scopes} if not is_test_file(path) else ():
+                an.changed_funcs.add((path, evidence.names_dep(scope)))
+                an.existed.add((path, evidence.names_dep(scope)))
+            if additive and not is_test_file(path):
+                an.additive[path] = additive
+            if not (changed or added or module_level or additive):
+                an.production.discard(path)  # formatting and comments: not a change
+                continue
+            if not (changed or added or module_level) and not is_test_file(path):
+                continue  # bindings nothing observes
+            if is_test_file(path):
+                # a test whose body alone changed is its own concern: the
+                # tests that enter it are that test. Anything else (a fixture
+                # or helper, a new or removed test, a decorator: parameters
+                # the map has no ids for) selects the module, as before.
+                tests = {n.replace("::", ".") for n in static_test_names(new_src)}
+                # an unobserved new binding in a test module may be a new test
+                narrow = not (added or module_level or headers or additive) and all(
+                    q in tests and (path, q) in (seen_funcs or ()) for q in changed)
+                if narrow:
+                    an.changed_funcs |= {(path, q) for q in changed}
+                    an.existed |= {(path, q) for q in changed}
+                else:
+                    select_test_file(
+                        path,
+                        f"module-level change in test file: {path}" if module_level
+                        else f"test file changed: {path}",
+                    )
+                continue
+            an.changed_funcs |= {(path, q) for q in changed | added}
+            an.existed |= {(path, q) for q in changed}
+            an.code_changed = True
+            if module_level:
+                # import-time code changed: every test importing this file is suspect
+                an.wholesale.add(path)
+                an.module_level[path] = module_level
+            continue
+
+        # modified file, by lines: changed lines -> functions, in NEW and each OLD version
         module_level = set()
         unreadable = False
-        new_src = now.text(path)
         if new_src is None:
             unreadable = True
         else:
             hit, uncovered = funcs_touching(function_spans(new_src), ch["new"], new_src)
             an.changed_funcs |= {(path, q) for q in hit}
             module_level |= uncovered
-        for source, old_lines in ch["old"].items():
-            old_src = old_source(source, path)
+        for old_lines, old_src in zip(ch["old"].values(), olds):
             if old_src is None:
                 unreadable = True
                 continue
@@ -571,6 +850,21 @@ def analyze(repo: Path, con, now: _Now, changes: dict[str, dict], all_tests: dic
         elif module_level or unreadable:
             # import-time code changed: every test importing this file is suspect
             an.wholesale.add(path)
+            an.changed_funcs.add((path, evidence.NAMES))
+        if not is_test_file(path):
+            an.code_changed = True
+    # a process that did not report what it ran opened the module
+    for path in {p for p, q in an.changed_funcs - code_before
+                 if p.endswith(".py") and not evidence.describe(p, q)} | an.wholesale:
+        an.changed_funcs.add((path, evidence.CODE))
+        an.existed.add((path, evidence.CODE))
+    # a process prongs could not record runs code, or reads files, unseen
+    if an.code_changed or an.files_changed:
+        an.changed_funcs.add((evidence.PROCESS, evidence.SPAWN))
+        an.existed.add((evidence.PROCESS, evidence.SPAWN))
+    if an.files_changed:
+        an.changed_funcs.add((evidence.PROCESS, evidence.NATIVE))
+        an.existed.add((evidence.PROCESS, evidence.NATIVE))
     return an
 
 
@@ -749,10 +1043,19 @@ def unseen_changes(an: "Analysis", seen_funcs: set, seen_files: set, files: Evid
     touches its file, or — when the map has never seen the file either and
     the file did not exist when the evidence was recorded — to everything.
     A file that did exist then and that no recorded run ever executed is
-    reachable only through some other change, which the diff shows."""
+    reachable only through some other change, which the diff shows; so is a
+    function that existed in the tree the evidence was recorded on (known
+    when the diff is taken from that tree, not from an explicit base)."""
     for path, qual in sorted(an.changed_funcs):
+        if evidence.describe(path, qual):
+            continue  # evidence of its own kind: nobody holding it is nobody affected
         if (path, qual) not in seen_funcs and path in seen_files:
-            an.unseen.setdefault(path, []).append(qual)
+            if an.exact and (path, qual) in an.existed:
+                # it existed in the very tree the tests were recorded on and
+                # none of them entered it: its body can reach none of them
+                an.unexecuted.append(f"{path}::{qual}")
+            else:
+                an.unseen.setdefault(path, []).append(qual)
     for path in sorted(an.production - seen_files):
         if not files.existed(path):
             an.run_all_reasons.append(
@@ -761,19 +1064,49 @@ def unseen_changes(an: "Analysis", seen_funcs: set, seen_files: set, files: Evid
             )
 
 
-def targets_for(selected: set[str], selected_files, all_tests) -> list[str]:
-    """What pytest is handed: whole-file targets, then node ids. A module
-    whose every known test is selected runs as one file too (and so does
-    every module when everything runs): pytest resolves one path instead of
-    one id per test, which on DRF (1,626 ids) cost ~10% of the suite's wall
-    time. A whole-file target subsumes that file's node ids."""
+def targets_for(selected: set[str], selected_files, all_tests) -> tuple[list[str], list[str]]:
+    """What pytest is handed: (targets, ids to deselect). Targets are
+    whole-file targets, then node ids. A module whose every known test is
+    selected runs as one file too (and so does every module when everything
+    runs): pytest resolves one path instead of one id per test, which on DRF
+    (1,626 ids) cost ~10% of the suite's wall time. A whole-file target
+    subsumes that file's node ids.
+
+    Targets are in the order pytest itself collects a tree: by path, one
+    component at a time, a directory's entries by name whether file or
+    directory, with a file's ids where the file would be. The tests of a
+    suite that depends on its order (one test registers what a later one
+    needs) then meet each other as they do in the suite; when everything
+    runs, this is the suite's own order. It also keeps a directory's targets
+    together: pytest collects a file target's directory afresh, with new
+    nodes for its subdirectories, and from pytest 9 a conftest's fixtures
+    belong to the directory node they were first collected under, so a
+    target in tests/ between two in tests/sub/ would leave the second
+    without tests/sub/conftest.py's fixtures ("fixture not found").
+
+    A parametrized test is targeted as its function, never as `name[id]`,
+    and the known parametrizations that are not selected are deselected. An
+    id can differ from run to run (a timestamp or a pid in a parameter), and
+    pytest refuses the whole run over one id it cannot find; this way such a
+    test runs under whatever its ids are now."""
     modules: dict[str, list[str]] = {}
     for t in all_tests:
         modules.setdefault(t.split("::", 1)[0], []).append(t)
     files = set(selected_files) | {
         mod for mod, tests in modules.items() if all(t in selected for t in tests)
     }
-    return sorted(files) + sorted(t for t in selected if t.split("::", 1)[0] not in files)
+    ids = {t.split("[", 1)[0] for t in selected if t.split("::", 1)[0] not in files}
+    deselect = sorted(
+        t for t in all_tests
+        if "[" in t and t not in selected and t.split("[", 1)[0] in ids
+    )
+    return sorted(files | ids, key=collection_order), deselect
+
+
+def collection_order(target: str) -> tuple[list[str], str]:
+    """Where pytest's own collection of the tree meets a file or a node id."""
+    path, _, node = target.partition("::")
+    return path.split("/"), node
 
 
 def broadening(path: str, quals: list[str]) -> str:
@@ -787,7 +1120,10 @@ def broadening(path: str, quals: list[str]) -> str:
 def select(db_path: Path, repo: Path, base: str | None = None, head: str | None = None, *,
            history_window: int = config.DEFAULTS["history_window"],
            max_map_age: int = config.DEFAULTS["max_map_age"],
-           flaky_window: int = config.DEFAULTS["flaky_window"]) -> dict:
+           flaky_window: int = config.DEFAULTS["flaky_window"],
+           force_all: str | None = None) -> dict:
+    """`force_all` is a reason to run everything that the caller found
+    (a failed import check): the result is the run-all plan, with it."""
     if provenance.git_head(repo) is None:
         return {"error": f"not a git repository with commits: {repo}", "mode": "error"}
     for rev in (base, head):
@@ -841,29 +1177,47 @@ def select(db_path: Path, repo: Path, base: str | None = None, head: str | None 
     evidence_files = EvidenceFiles(repo, contributing)
     ev["unmapped_tests"] = sum(1 for mapped, _ in all_tests.values() if not mapped)
     ev["map_age"] = age = map_age(con, repo, head) | {"max_map_age": max_map_age}
-    stale: list[str] = []
+    stale: list[str] = [force_all] if force_all else []
     if age["commits_behind_head"] is None:
         stale.append(f"map age unknown: {age['unknown']}")
     elif age["commits_behind_head"] > max_map_age:
         stale.append(f"map is {age['commits_behind_head']} commits behind HEAD "
                      f"(max_map_age {max_map_age})")
 
+    if head is None:
+        # a dependency that changed reaches any test, and no file of the
+        # repository need differ for it (a lock file is not what is installed)
+        here = provenance.environment(str(repo))
+        then = {provenance.fingerprint_field(r["recorder"], "env") for r in contributing}
+        if then - {None, here}:
+            stale.append("the installed packages differ from those the map's evidence "
+                         "was recorded with")
     missing: dict[int, str] = {}  # evidence run -> its commit, absent from this repository
     trees = build_trees(repo, contributing, base, ev, missing)
     untracked = provenance.dirty_files(repo) if head is None else {}
     git_cache: dict[str, dict] = {}
     analyses: list[Analysis] = []
-    inert = config.inert(repo)
+    inert, suite = config.inert(repo), tuple(config.suite(repo))
+    project = RepoProject(repo, now, coll_files)
+    ignore_docstrings = config.flag(repo, "ignore_docstrings")
+    recorders = {r["id"]: r["recorder"] for r in contributing}
     for tree in trees:
-        an = Analysis()
+        an = Analysis(exact=tree.run_ids is not None)
         changes = tree_changes(repo, tree, now, con, git_cache, untracked, an)
-        analyze(repo, con, now, changes, all_tests, an, inert)
+        analyze(repo, con, now, changes, all_tests, an, inert, project, seen_funcs,
+                ignore_docstrings, watched=all(
+                    provenance.fingerprint_field(recorders.get(rid), "watch") is not None
+                    for rid in (recorders if tree.run_ids is None else tree.run_ids)),
+                suite=suite, seen_files=seen_files)
         # import/collection-time execution: a changed function that runs during
         # collection (decorators, module-level declarations) can break any test
         # before it even starts — no per-test attribution possible, so run all.
         for path, qual in sorted(an.changed_funcs):
             if (path, qual) in coll_funcs:
-                an.run_all_reasons.append(f"executed at import/collection time: {path}::{qual}")
+                what = evidence.describe(path, qual)
+                an.run_all_reasons.append(
+                    f"collection {what}" if what
+                    else f"executed at import/collection time: {path}::{qual}")
         for path in sorted(an.wholesale):
             if path in coll_files:
                 an.run_all_reasons.append(f"module-level change in import-time file: {path}")
@@ -881,38 +1235,58 @@ def select(db_path: Path, repo: Path, base: str | None = None, head: str | None 
         for path, quals in an.unseen.items():
             unseen[path] = sorted(set(unseen.get(path, [])) | set(quals))
     broadened = [broadening(path, quals) for path, quals in sorted(unseen.items())]
-    changed_funcs = sorted({f"{p}::{q}" for a in analyses for p, q in a.changed_funcs})
+    changed_funcs = sorted({f"{p}::{q}" for a in analyses for p, q in a.changed_funcs
+                            if not evidence.describe(p, q)})
     wholesale = sorted({p for a in analyses for p in a.wholesale})
+    # what the unit analysis decided, for the receipt
+    units_block = {
+        "module_level": {p: r for a in analyses for p, r in sorted(a.module_level.items())},
+        "additive": {p: r for a in analyses for p, r in sorted(a.additive.items())},
+        "unexecuted": sorted({f for a in analyses for f in a.unexecuted}),
+        # changed non-Python files that no process opened while a test ran
+        "unread": sorted({f for a in analyses for f in a.unread}),
+        "outside": sorted({f for a in analyses for f in a.outside}),
+    }
+    # an unobserved binding still executes at import: collect everything once
+    import_check = sorted({t.split("::", 1)[0] for t in all_tests}) if units_block["additive"] else []
     # known tests the selector expects not to exist any more: they are
     # selected (their module runs whole), and cannot produce a result
     vanished = sorted({t for a in analyses for t in a.vanished if t in all_tests})
 
-    if run_all_reasons:
-        # a changed test module is still targeted whole, so its new tests run
-        # and its deleted ones never reach pytest as node ids
-        run_all_files: dict[str, str] = {}
-        for an in analyses:
-            run_all_files.update(an.selected_files)
-        con.close()
-        return {
-            "mode": "run_all",
-            "reasons": run_all_reasons,
-            "selected": {t: "run_all" for t in sorted(all_tests)},
-            "selected_files": run_all_files,
-            "targets": targets_for(set(all_tests), run_all_files, all_tests),
-            "n_selected": len(all_tests),
-            "n_skipped": 0,
-            "n_total": len(all_tests),
-            "changed_functions": changed_funcs,
-            "changed_files_wholesale": wholesale,
-            "vanished": vanished,
-            "broadened": broadened,
-            "flaky": flaky,
-            "history": history,
-            "evidence": ev,
-        }
+    # import-time code changed and nothing else asks for everything: select
+    # by what import now produces differently (state.py), when every tree
+    # that saw such a change has a snapshot to compare with
+    if head is None and config.import_state(repo) is not None:
+        jdir = journal.journal_dir(repo)
+        state.prune(repo, {r["journal_key"] for r in contributing}
+                    | {f.stem for f in journal.pending_all(jdir)})
+    state_bases: list | None = None
+    if (run_all_reasons and head is None and config.import_state(repo) == "select"
+            and all(r.startswith(state.REASONS) for r in run_all_reasons)):
+        keys = {r["id"]: r["journal_key"] for r in contributing}
+        state_bases = []
+        for tree, an in zip(trees, analyses):
+            if not an.run_all_reasons:
+                continue
+            snap = None
+            if tree.run_ids is None:
+                # an explicit base: a recorded run of exactly that commit,
+                # with nothing uncommitted, saw what import produced there
+                at = provenance.rev_parse(repo, tree.commit)
+                runs = [r["id"] for r in contributing
+                        if r["commit_sha"] == at and not r["dirty_files"] and not r["tree_changed"]]
+            else:
+                runs = tree.run_ids
+            for rid in sorted(runs, reverse=True):
+                snap = state.load(repo, keys[rid]) if rid in keys else None
+                if snap is not None:
+                    break
+            state_bases.append((tree, snap))
+        if not state_bases or any(snap is None for _, snap in state_bases):
+            state_bases = None
 
     known_runs = {rid for t in trees if t.run_ids for rid in t.run_ids} | set(missing)
+    by_state: dict[int, set[str]] = {}  # tree -> files left to the import-state rule
     selected: dict[str, str] = {}  # test_id -> reason
     selected_files: dict[str, str] = {}
     for t, (_, deps_run) in all_tests.items():
@@ -934,10 +1308,17 @@ def select(db_path: Path, repo: Path, base: str | None = None, head: str | None 
                 "WHERE f.path=? AND fn.qualname=?",
                 (path, qual),
             )
+            reason = evidence.describe(path, qual) or f"touches changed function {path}::{qual}"
             for (t,) in rows:
                 if t in in_tree:
-                    selected.setdefault(t, f"touches changed function {path}::{qual}")
+                    selected.setdefault(t, reason)
         for path in an.wholesale:
+            if state_bases is not None and path in coll_files and path in an.module_level:
+                # what this module's import-time code built is compared
+                # itself: the tests that reach what changed, not every test
+                # that touches the file
+                by_state.setdefault(id(tree), set()).add(path)
+                continue
             rows = con.execute(
                 "SELECT DISTINCT t.test_id FROM tests t JOIN current_links l ON l.test_id=t.id "
                 "JOIN funcs fn ON fn.id=l.func_id JOIN files f ON f.id=fn.file_id "
@@ -974,13 +1355,74 @@ def select(db_path: Path, repo: Path, base: str | None = None, head: str | None 
         if not mapped:
             selected.setdefault(t, "unmapped test (conservative)")
 
+    import_state = None
+    if state_bases is not None:
+        got = state.collect(repo, sorted({t.split("::", 1)[0] for t in all_tests}))
+        # a changed module one of the two snapshots never imported (a run
+        # that collected other test modules) cannot be compared
+        blind = sorted({
+            path for tree, snap in state_bases for path in by_state.get(id(tree), ())
+            if got["snapshot"] is not None
+            and (path not in snap["modules"] or path not in got["snapshot"]["modules"])
+        })
+        if not got["ok"] or got["snapshot"] is None:
+            # the tree does not import: everything runs, and reports it
+            run_all_reasons.append(
+                f"import check failed: collecting the suite exited {got['exit']}")
+        elif blind:
+            run_all_reasons.append(
+                "no import-state snapshot covers " + ", ".join(blind))
+        else:
+            import_state = {"overrode": run_all_reasons, "trees": []}
+            for tree, snap in state_bases:
+                change = state.diff(snap, got["snapshot"])
+                for t in state.reach(con, repo, change):
+                    if t in all_tests and (tree.run_ids is None
+                                           or all_tests[t][1] in tree.run_ids
+                                           or all_tests[t][1] not in known_runs):
+                        selected.setdefault(t, "reaches import-time state that changed")
+                import_state["trees"].append(state.summary(change))
+            run_all_reasons = []
+            import_check = []  # the suite was just collected
+
+    if run_all_reasons:
+        # a changed test module is still targeted whole, so its new tests run
+        # and its deleted ones never reach pytest as node ids
+        run_all_files: dict[str, str] = {}
+        for an in analyses:
+            run_all_files.update(an.selected_files)
+        con.close()
+        return {
+            "mode": "run_all",
+            "reasons": run_all_reasons,
+            "selected": {t: "run_all" for t in sorted(all_tests)},
+            "selected_files": run_all_files,
+            "targets": targets_for(set(all_tests), run_all_files, all_tests)[0],
+            "deselect": [],
+            "n_selected": len(all_tests),
+            "n_skipped": 0,
+            "n_total": len(all_tests),
+            "changed_functions": changed_funcs,
+            "changed_files_wholesale": wholesale,
+            "vanished": vanished,
+            "broadened": broadened,
+            "units": units_block,
+            "import_check": [],  # everything is collected anyway
+            # what the rules below the run-all ones would have selected: a
+            # run of everything is a free audit of them (see cmd_run)
+            "shadow": sorted(selected),
+            "flaky": flaky,
+            "history": history,
+            "evidence": ev,
+        }
+
+    targets, deselect = targets_for(set(selected), selected_files, all_tests)
+    con.close()
     skipped = {
         t: "no overlap between this test's coverage map and the diff"
         for t in all_tests
         if t not in selected
     }
-    targets = targets_for(set(selected), selected_files, all_tests)
-    con.close()
     return {
         "mode": "select",
         "changed_functions": changed_funcs,
@@ -988,11 +1430,15 @@ def select(db_path: Path, repo: Path, base: str | None = None, head: str | None 
         "selected": {t: selected[t] for t in sorted(selected)},
         "selected_files": selected_files,
         "targets": targets,
+        "deselect": deselect,
         "n_selected": len(selected),
         "n_skipped": len(skipped),
         "n_total": len(all_tests),
         "vanished": vanished,
         "broadened": broadened,
+        "units": units_block,
+        "import_check": import_check,
+        "import_state": import_state,
         "flaky": flaky,
         "history": history,
         "evidence": ev,
