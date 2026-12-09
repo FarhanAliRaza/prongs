@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from prongs import journal
+from prongs import journal, watch
 
 MOD = '''import json
 import subprocess
@@ -345,6 +345,59 @@ def test_a_changed_class_selects_whoever_holds_it(tables):
         {"globals": 0, "classes": 1, "holders": 1, "names": ["DEFAULT", "Shape"]}]
     assert sel["selected"]["tests/test_s.py::test_default"] == "reaches import-time state that changed"
     assert "tests/test_s.py::test_unrelated" not in sel["selected"]
+
+
+@pytest.mark.parametrize("watched", [
+    "0", pytest.param("1", marks=pytest.mark.skipif(not watch.available(), reason="inotify"))])
+def test_a_data_file_read_at_import_selects_the_tests_that_reach_what_it_built(tables, watched):
+    # a test module and a production module read tracked files while they
+    # are imported: what import produced (a global holding the contents)
+    # changed, not everything. The kernel sees the same opens, from no
+    # process in particular: they are still the import's
+    tables.env["PRONGS_WATCH"] = watched
+    tables.write("data/greeting.txt", "hello")
+    tables.write("data/limit.txt", "3")
+    tables.write("pkg/limits.py", "import pathlib\n\nLIMIT = int(pathlib.Path('data/limit.txt')"
+                 ".read_text())\n\n\ndef limit():\n    return LIMIT\n\n\ndef zero():\n"
+                 "    return 0\n")
+    tables.write("tests/test_g.py", "import pathlib\n\nfrom pkg import limits\n\n"
+                 "GREETING = pathlib.Path('data/greeting.txt').read_text()\n\n\n"
+                 "def test_greeting():\n    assert GREETING == 'hello'\n\n\n"
+                 "def test_limit():\n    assert limits.limit() == 3\n\n\n"
+                 "def test_neither():\n    assert limits.zero() == 0\n")
+    tables.commit("data read at import")
+    assert tables.record().returncode == 0
+    tables.write("data/greeting.txt", "bye")
+    tables.write("data/limit.txt", "4")
+    sel = tables.select()
+    assert sel["mode"] == "select" and sel["import_state"] == {
+        "overrode": ["collection imports a module that reads changed file data/greeting.txt",
+                     "collection imports a module that reads changed file data/limit.txt"],
+        "trees": [{"globals": 2, "classes": 0, "holders": 0, "names": ["GREETING", "LIMIT"]}],
+    }
+    assert {t.split("::")[-1]: why for t, why in sel["selected"].items()
+            if "process" not in why} == {
+        "test_greeting": "reaches import-time state that changed",
+        "test_limit": "reaches import-time state that changed",
+    }
+    assert tables.cli("run", "--no-record", code=1)["summary"]["failed"] == 2
+
+
+def test_a_data_file_a_collection_hook_reads_still_runs_everything(tables):
+    # pytest_generate_tests turns the file into test ids, and no global
+    # holds what it read: nothing import produced can say what changed
+    tables.write("data/gen.txt", "1 2")
+    tables.write("tests/conftest.py", "import pathlib\n\n\ndef pytest_generate_tests(metafunc):\n"
+                 "    if 'g' in metafunc.fixturenames:\n        metafunc.parametrize("
+                 "'g', pathlib.Path('data/gen.txt').read_text().split())\n")
+    tables.write("tests/test_q.py", "def test_gen(g):\n    assert g != '3'\n")
+    tables.commit("ids from a file")
+    assert tables.record().returncode == 0
+    tables.write("data/gen.txt", "1 2 3")
+    sel = tables.select()
+    assert (sel["mode"], sel["reasons"]) == (
+        "run_all", ["collection reads changed file data/gen.txt"])
+    assert tables.cli("run", "--no-record", code=1)["summary"]["failed"] == 1
 
 
 def test_import_state_in_shadow_runs_everything_and_reports(tables):
