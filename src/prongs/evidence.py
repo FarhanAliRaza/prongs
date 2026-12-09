@@ -54,6 +54,9 @@ from pathlib import Path
 from prongs import journal, watch
 
 FILE, NAMES, PROCESS, SPAWN, NATIVE = "<file>", "<names>", "<process>", "<spawn>", "<native>"
+# a file collection read only from the body of a module being imported: what it
+# read is in what import produced, so the import-state rule can answer for it
+IMPORT_FILE = "<file:import>"
 DIR, CODE = "<dir>", "<code>"
 CHILD_DIR, CHILD_ROOT, CHILD_TEST = "PRONGS_CHILD", "PRONGS_CHILD_ROOT", "PRONGS_TEST"
 SPAWN_EVENTS = {"subprocess.Popen", "os.fork", "os.forkpty", "os.posix_spawn", "os.spawn",
@@ -72,6 +75,8 @@ def describe(path: str, qual: str) -> str | None:
     """A selection reason for a pseudo-function, or None for a real one."""
     if qual == FILE:
         return f"reads changed file {path}"
+    if qual == IMPORT_FILE:
+        return f"imports a module that reads changed file {path}"
     if qual == NAMES or qual.startswith("<names:"):
         return f"lists the names of {path}" + (f" ({qual[7:-1]})" if qual != NAMES else "")
     if qual == DIR:
@@ -157,6 +162,10 @@ class Evidence:
         # files), and whether it can be trusted (see sync)
         self.code: set[str] = set()
         self.blind = False
+        # until collection finishes, the tracked files read from the body of
+        # a project module being imported (and from nowhere else)
+        self.collecting = True
+        self.import_reads: set[str] = set()
         self.watch = watch.start(rootpath, tracked)
         self._modules: dict[str, str | None] = {}
         self.child_dir = tempfile.mkdtemp(prefix="prongs-child-")
@@ -214,7 +223,9 @@ class Evidence:
                 continue
             if f.endswith(".py"):
                 self.code.add(self.root + f)
-            else:
+            elif not (self.collecting and not self.spawns and self.root + f in self.import_reads):
+                # with no process started, the kernel saw the open the hook
+                # already placed in an import (inotify names no process)
                 self.deps.add((self.root + f, FILE, 0))
         for d in dirs:
             self.deps.add((self.root + (d or "."), DIR, 0))
@@ -238,7 +249,27 @@ class Evidence:
             return
         path = os.path.abspath(path)
         if path.startswith(self.root) and path[len(self.root):] in self.tracked:
-            self.deps.add((path, FILE, 0))
+            if self.collecting and self.importing():
+                self.import_reads.add(path)
+            else:
+                self.deps.add((path, FILE, 0))
+
+    def importing(self) -> bool:
+        """Whether the caller runs inside the body of a project module being
+        imported: a `<module>` frame whose globals are that module's own
+        namespace in sys.modules, so neither a script run as __main__ (a
+        runner calling pytest.main) nor code exec'd into a dict."""
+        f = sys._getframe(2)
+        while f is not None:
+            code = f.f_code
+            if (code.co_name == "<module>" and code.co_filename.startswith(self.root)
+                    and "site-packages" not in code.co_filename):
+                name = f.f_globals.get("__name__")
+                mod = sys.modules.get(name) if name != "__main__" else None
+                if mod is not None and getattr(mod, "__dict__", None) is f.f_globals:
+                    return True
+            f = f.f_back
+        return False
 
     def spawned(self, event: str, args: tuple) -> None:
         program = None

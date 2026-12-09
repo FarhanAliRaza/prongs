@@ -70,7 +70,7 @@ Selection reasons you will see under `selected_by_reason`:
 | `reads changed file` | the test opened a tracked non-Python file that changed |
 | `lists the names of` | the test called `dir()`/`vars()` on a module or class that gained or lost a name |
 | `starts a process prongs could not record` | the test starts a process (not Python, or killed): it runs on any production change |
-| `reaches import-time state that changed` | import-time code changed and `import_state` is on: the test entered a function naming a global or class that import now builds differently |
+| `reaches import-time state that changed` | import-time code, or a file a module body read at import, changed and `import_state` is on: the test entered a function naming a global or class that import now builds differently |
 | `recent status change` | the outcome flipped within the last `history_window` rollups |
 | `unmapped test (conservative)` | the map holds no dependency evidence for it |
 

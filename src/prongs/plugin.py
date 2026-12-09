@@ -224,9 +224,11 @@ class ProngsCov:
         # is the test-file rules' business, not a reason to run everything)
         ev = self.evidence
         ev.sync()
+        ev.collecting = False
         self.records[journal.COLLECTION] = (
             0.0, "collection",
-            frozenset(self._current | {d for d in ev.deps if d[1] != evidence.DIR}))
+            frozenset(self._current | {d for d in ev.deps if d[1] != evidence.DIR}
+                      | {(p, evidence.IMPORT_FILE, 0) for p in ev.import_reads}))
 
     @pytest.hookimpl(wrapper=True)
     def pytest_fixture_setup(self, fixturedef, request):

@@ -63,9 +63,11 @@ from pathlib import Path, PurePath
 
 OUT = "PRONGS_STATE_OUT"  # a collecting session with this set writes its snapshot there
 VERSION = 3
-# the run-all reasons this rule answers: import-time code changed
+# the run-all reasons this rule answers: import-time code changed, or a file a
+# module body read while it was imported (what it built is in the snapshot too;
+# a file collection read anywhere else, a pytest_generate_tests, is not)
 REASONS = ("module-level change in import-time file", "executed at import/collection time",
-           "collection lists the names of")
+           "collection lists the names of", "collection imports a module that reads changed file")
 ADDRESS = re.compile(r" at 0x[0-9a-fA-F]+|0x[0-9a-fA-F]{6,}")
 CLASS_NOISE = {"__dict__", "__weakref__", "__module__", "__qualname__", "__firstlineno__",
                "__static_attributes__", "__annotate_func__", "__annotations_cache__"}

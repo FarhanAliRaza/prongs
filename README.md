@@ -187,12 +187,14 @@ None of this can see a module's names taken from `module.__dict__` directly, or 
 Run `prongs audit` on your suite to check these rules.
 
 **Import-time code.** A changed module-level statement, class attribute, or function that a module body calls runs everything by default: function entry cannot say which tests use the objects that code built.
+So does a changed tracked file that a module body reads while it is imported (a test module loading fixture data into a global).
 With `import_state = true`, prongs compares what import *produced* instead.
 
 - A recorded run stores a fingerprint of every project module global and every project class attribute, taken after collection in a fresh process. Functions are fingerprinted without their code, since a changed body is found by the tests that enter it.
 - When a change would run everything only for an import-time reason, the suite is collected once (nothing runs) and fingerprinted again.
 - Selected are the tests the other rules select, plus those that can reach what changed: tests that entered a function whose source names a changed global, a changed class or one of its subclasses, or anything that holds a changed class or an instance of one; and tests that entered a method of a changed class.
 - A changed function body that leaves import's result as it was selects only the tests that enter the function.
+- A file read anywhere else during collection (a `pytest_generate_tests` hook, a plugin) keeps running everything: what it read need not land in any global.
 - If the tree does not import, everything runs and reports the error.
 
 - If a changed module is in no snapshot to compare with, everything runs and says which.

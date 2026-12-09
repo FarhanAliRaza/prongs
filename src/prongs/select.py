@@ -720,9 +720,10 @@ def analyze(repo: Path, con, now: _Now, changes: dict[str, dict], all_tests: dic
             # (configuration: is_environment).
             if configured_inert(path, inert):
                 continue
-            if (path, evidence.FILE) in seen:
-                an.changed_funcs.add((path, evidence.FILE))
-                an.existed.add((path, evidence.FILE))
+            read = [(path, q) for q in (evidence.FILE, evidence.IMPORT_FILE) if (path, q) in seen]
+            if read:
+                an.changed_funcs.update(read)
+                an.existed.update(read)
                 an.files_changed = True
             elif is_inert(path):
                 pass
