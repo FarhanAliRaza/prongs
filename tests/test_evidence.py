@@ -383,6 +383,37 @@ def test_a_data_file_read_at_import_selects_the_tests_that_reach_what_it_built(t
     assert tables.cli("run", "--no-record", code=1)["summary"]["failed"] == 2
 
 
+@pytest.mark.skipif(not watch.available(), reason="inotify")
+@pytest.mark.parametrize("child", ["true", "cat data/greeting.txt"])
+def test_a_process_collection_starts_decides_whose_open_the_kernel_saw(tables, child):
+    # the kernel names no process: an open it reports is the import's only
+    # if no child process was alive while it could have been made. One that
+    # exits before the read (a plugin asking git for its version) leaves the
+    # read to the import; one that reads the file itself runs everything,
+    # since what it read is in no global
+    tables.env["PRONGS_WATCH"] = "1"
+    tables.write("data/greeting.txt", "hello")
+    tables.write("tests/test_g.py", "import pathlib\nimport subprocess\n\n"
+                 f"subprocess.run({child!r}, shell=True, stdout=subprocess.DEVNULL)\n"
+                 "GREETING = pathlib.Path('data/greeting.txt').read_text()\n\n\n"
+                 "def test_greeting():\n    assert GREETING == 'hello'\n\n\n"
+                 "def test_neither():\n    pass\n")
+    tables.commit("a process, then a read")
+    assert tables.record().returncode == 0
+    tables.write("data/greeting.txt", "bye")
+    sel = tables.select()
+    if child == "true":
+        assert sel["mode"] == "select" and sel["import_state"]["overrode"] == [
+            "collection imports a module that reads changed file data/greeting.txt"]
+        assert sel["selected"]["tests/test_g.py::test_greeting"] == (
+            "reaches import-time state that changed")
+        assert "tests/test_g.py::test_neither" not in sel["selected"]
+    else:
+        assert (sel["mode"], sel["reasons"]) == ("run_all", [
+            "collection imports a module that reads changed file data/greeting.txt",
+            "collection reads changed file data/greeting.txt"])
+
+
 def test_a_data_file_a_collection_hook_reads_still_runs_everything(tables):
     # pytest_generate_tests turns the file into test ids, and no global
     # holds what it read: nothing import produced can say what changed
