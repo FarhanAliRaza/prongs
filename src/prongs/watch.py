@@ -31,6 +31,7 @@ import ctypes
 import os
 import struct
 import sys
+from pathlib import Path
 
 IN_OPEN, IN_CREATE, IN_Q_OVERFLOW, IN_ISDIR = 0x20, 0x100, 0x4000, 0x40000000
 IN_ONLYDIR = 0x01000000
@@ -41,6 +42,16 @@ CACHE = "__pycache__"
 
 def available() -> bool:
     return sys.platform.startswith("linux") and os.environ.get("PRONGS_WATCH") != "0"
+
+
+def children() -> bool:
+    """Whether this process has a child process (Linux: /proc), zombies
+    included. True when it cannot tell."""
+    try:
+        return any(Path(f"{t}/children").read_text().strip()
+                   for t in Path("/proc/self/task").iterdir())
+    except OSError:
+        return True
 
 
 def source_of(compiled: str) -> str:

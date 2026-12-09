@@ -166,6 +166,9 @@ class Evidence:
         # a project module being imported (and from nowhere else)
         self.collecting = True
         self.import_reads: set[str] = set()
+        # no child process was alive since the watcher was last drained: what
+        # it reports now was opened by this process (or none of the session's)
+        self.quiet = True
         self.watch = watch.start(rootpath, tracked)
         self._modules: dict[str, str | None] = {}
         self.child_dir = tempfile.mkdtemp(prefix="prongs-child-")
@@ -223,15 +226,18 @@ class Evidence:
                 continue
             if f.endswith(".py"):
                 self.code.add(self.root + f)
-            elif not (self.collecting and not self.spawns and self.root + f in self.import_reads):
-                # with no process started, the kernel saw the open the hook
-                # already placed in an import (inotify names no process)
+            elif not (self.collecting and self.quiet and self.root + f in self.import_reads):
+                # inotify names no process: with none of ours alive while it
+                # could have been made, this is the open the hook already
+                # placed in an import
                 self.deps.add((self.root + f, FILE, 0))
         for d in dirs:
             self.deps.add((self.root + (d or "."), DIR, 0))
         # lost events, or a look at the repository's own state (which files
         # are tracked, what is staged): nothing here describes what it saw
         self.blind = self.blind or repo or lost
+        if self.collecting:
+            self.quiet = not watch.children()
 
     def unseen(self) -> set[tuple[str, str, int]]:
         """What stands in for a process that did not report what it ran: the
@@ -250,6 +256,9 @@ class Evidence:
         path = os.path.abspath(path)
         if path.startswith(self.root) and path[len(self.root):] in self.tracked:
             if self.collecting and self.importing():
+                # drained first: the window this open's event lands in starts
+                # here (the audit hook runs before the open itself)
+                self.sync()
                 self.import_reads.add(path)
             else:
                 self.deps.add((path, FILE, 0))
@@ -272,6 +281,12 @@ class Evidence:
         return False
 
     def spawned(self, event: str, args: tuple) -> None:
+        if self.collecting:
+            # what was opened up to here was opened before this process
+            # existed; from here a child may open anything until a drain
+            # finds none alive
+            self.sync()
+            self.quiet = False
         program = None
         if event == "subprocess.Popen":
             program = args[0] or (args[1] if isinstance(args[1], (str, bytes)) else
