@@ -253,7 +253,9 @@ def audit(repo: Path, base: str | None = None, *, python: str = sys.executable,
     con = mapdb.connect(str(db))
     try:
         base_statuses = map_statuses(con) if baseline is None else dict(baseline)
-        run = observe(repo, python, pytest_args, record=record)
+        # the suite the map describes ([tool.prongs] suite), not every test
+        # pytest finds in a repository without testpaths
+        run = observe(repo, python, pytest_args, targets=config.suite(repo), record=record)
         out = {
             "base": base or "evidence",
             "head": provenance.git_head(repo),
