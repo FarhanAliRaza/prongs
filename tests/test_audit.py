@@ -129,3 +129,17 @@ def test_audit_control_checks_out_the_base_commit_in_place(recorded):
         "tests/test_once.py::test_once", "failed", "failed")
     assert recorded.git("rev-parse", "--abbrev-ref", "HEAD") == branch  # put back
     assert "2 * 1" in recorded.read("pkg/mod.py")
+
+
+def test_audit_runs_the_suite_the_suite_setting_names(repo):
+    # no testpaths, two suites: the full run an audit compares against is
+    # the suite the map describes, not every test pytest can find
+    repo.write("pyproject.toml", '[tool.prongs]\nsuite = ["tests"]\n')
+    repo.write("other/test_o.py", "def test_o():\n    assert False\n")
+    repo.commit("another suite")
+    assert repo.record("tests").returncode == 0
+    repo.edit("pkg/mod.py", "return 2", "return 3")  # breaks test_b and test_c
+    out = repo.cli("audit")
+    assert out["full_run"]["n_results"] == 3
+    assert out["status_changes"] == {"total": 2, "selected": 2, "unselected": 0}
+    assert (out["verdict"], out["misses"], out["pollution"]) == ("pass", [], [])
